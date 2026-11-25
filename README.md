@@ -83,7 +83,7 @@ dsh plugin --profile <profile> install @amov87/dsh-googledrive
 Или прямо из репозитория (нужен установленный Git):
 
 ```bash
-dsh plugin --profile <profile> install github:<owner>/dsh-googledrive
+dsh plugin --profile <profile> install github:am87tt-sys/dsh-googledrive
 ```
 
 `<profile>` — имя вашего профиля DeepSeek Harness, `<owner>` — владелец репозитория.
@@ -315,7 +315,7 @@ Sheets tools (`gdrive_*`) without Google Cloud and without OAuth.
 - The token is stored as a harness credential record, never in configuration files. It is
   verified immediately by `gdrive_setup`, so a wrong URL or token fails at setup time.
 - Install from npm — `dsh plugin --profile <profile> install @amov87/dsh-googledrive` — or from the
-  repository with `install github:<owner>/dsh-googledrive`, or through the Web UI:
+  repository with `install github:am87tt-sys/dsh-googledrive`, or through the Web UI:
   **Plugins → Install bundle**.
 - Drive: list, find, download (Google files are exported to docx/xlsx/pptx), upload, mkdir, move,
   trash. Sheets: list, metadata, read, batch read, write, append, clear, create, add sheet.

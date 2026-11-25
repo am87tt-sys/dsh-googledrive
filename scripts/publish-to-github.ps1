@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Публикация репозитория dsh-googledrive на GitHub.
 
@@ -22,7 +22,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Owner = 'amov87',
+    [string]$Owner = 'am87tt-sys',
     [string]$Repo = 'dsh-googledrive',
     [string]$Branch = 'main'
 )

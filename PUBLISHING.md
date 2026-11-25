@@ -5,7 +5,7 @@
 | Канал | Команда установки для пользователя | Нужен ли Git |
 |---|---|---|
 | **npm** (рекомендуется) | `dsh plugin install @amov87/dsh-googledrive` | нет |
-| **GitHub** | `dsh plugin install github:<логин>/dsh-googledrive` | да, на машине пользователя |
+| **GitHub** | `dsh plugin install github:am87tt-sys/dsh-googledrive` | да, на машине пользователя |
 
 npm лучше тем, что снимает единственный реальный барьер: у обычного человека Git
 не установлен, а `pnpm` без него git-зависимость не поставит.
