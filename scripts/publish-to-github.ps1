@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Публикация репозитория dsh-googledrive на GitHub.
 
