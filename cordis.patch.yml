@@ -1,0 +1,15 @@
+# dsh-googledrive: Google Drive, Docs and Sheets for DeepSeek Harness.
+#
+# Installing this bundle adds one Host plugin row. The plugin registers its
+# `gdrive_*` tools into the agent's tool list and talks HTTPS to an Apps Script
+# web app inside the user's own Google account, so no Google Cloud project and
+# no OAuth client are required.
+#
+# Connection settings are NOT written here. The plugin stores the deployment URL
+# and shared token as a credential record when the user runs `gdrive_setup`,
+# which keeps the secret out of every configuration file. The fields below are
+# only a fallback for headless deployments.
+- insert:
+    - id: dsh-googledrive
+      name: '@amov87/dsh-googledrive'
+      config: {}

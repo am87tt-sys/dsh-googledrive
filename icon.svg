@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" role="img" aria-labelledby="dsh-googledrive-title">
+  <title id="dsh-googledrive-title">dsh-googledrive</title>
+  <path d="M7.8 19.2C5 19.2 2.7 17.2 2.7 14.6C2.7 12.2 4.3 10.2 6.6 9.7C7.3 6.4 10.3 4 13.7 4C17 4 19.8 6.5 20.7 9.7C21.6 10.5 22.3 12.2 21.9 14.4C21.3 16.9 19.6 19.2 17.8 19.2Z" opacity=".5"/>
+  <path d="M10.2 9H13.3L15.3 11V15.6A1.2 1.2 0 0 1 14.1 16.8H10.2A1.2 1.2 0 0 1 9 15.6V10.2A1.2 1.2 0 0 1 10.2 9Z"/>
+  <path d="M13.3 9V11H15.3"/>
+</svg>

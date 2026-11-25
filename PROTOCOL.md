@@ -1,0 +1,315 @@
+# Bridge protocol (v2)
+
+The contract between the **DSH plugin** (client) and the **Google Apps Script
+web app** (server). Any implementation that honours this document is
+interchangeable: the client never parses Google responses directly.
+
+```
+DSH host process
+  └── dsh-googledrive host plugin (index.js)
+        └── HTTPS POST application/json
+              └── Google Apps Script Web App (Code.gs)
+                    └── DriveApp / SpreadsheetApp / DocumentApp
+```
+
+## Transport
+
+- One endpoint: the deployed script URL, which always ends in `/exec`.
+- Method: `POST`.
+- Request body: `{"token": "<shared secret>", "action": "<name>", "params": {…}}`.
+- Response body: `{"ok": true, "data": {…}}` or `{"ok": false, "error": "<message>"}`.
+- Every response is JSON with `Content-Type: application/json`. A login page or
+  HTML body instead of JSON means the deployment is private or the URL is not
+  `/exec`; the client reports this explicitly.
+- Apps Script always answers `HTTP 200` for handled requests; errors travel in
+  the `ok:false` envelope, not in the status line. The client must therefore
+  parse the body even on a nominal success status.
+- Cold starts cost 1–3 s. The client uses a generous timeout (default 180 s).
+
+## Envelope rules
+
+| Field | Type | Notes |
+|---|---|---|
+| `token` | string | Compared byte-for-byte with the script constant. Mismatch → `ok:false, error:"invalid token"`. |
+| `action` | string | One of the actions below. Unknown → `ok:false`. |
+| `params` | object | Optional; defaults to `{}`. |
+| `data` | any JSON | Action result, only when `ok:true`. |
+| `error` | string | Human-readable, only when `ok:false`. |
+| `code` | string | Optional machine code, e.g. `NOT_FOUND`, `TOKEN`, `LIMIT`. |
+
+## Response limits
+
+- A single response must stay under **20 MB** so the JSON envelope survives
+  Apps Script's response cap. `download`/`exportFile` refuse larger payloads and
+  report `code: "TOO_LARGE"` instead of truncating.
+- Text reads are capped by the caller (`maxChars`), never silently dropped
+  without the `truncated` flag.
+
+## Actions
+
+### `ping`
+
+Connectivity and identity check.
+
+```jsonc
+{} // params
+// → data
+{ "version": "2.0.0", "account": "me@example.com", "timezone": "Europe/Minsk",
+  "time": "2026-01-01T00:00:00.000Z",
+  "capabilities": { "drive": true, "sheets": true, "docs": true } }
+```
+
+### Drive: browsing
+
+`tree` — folders and files below a folder.
+
+```jsonc
+{ "folderId": "…?", "depth": 2, "limit": 300 }
+// → { "root": { "id": "…", "name": "…" },
+//     "depth": 2, "truncated": false,
+//     "items": [ { "kind": "file"|"folder", "id": "…", "name": "…",
+//                  "path": "/My Drive/A/B", "mimeType": "…", "size": 0,
+//                  "updated": "ISO", "exportedAs": "docx"|null, "url": "…" } ] }
+```
+
+`depth` is 1–5 (default 2), `limit` 1–1000 (default 300). Omitted `folderId`
+means the account's My Drive root. `path` is a display convenience and may be
+relative to the requested root rather than absolute.
+
+`find` — search by title substring.
+
+```jsonc
+{ "query": "report", "limit": 30, "mimeType": "application/vnd.google-apps.document" }
+// → { "query": "report", "files": [ …same item shape as tree… ] }
+```
+
+`limit` 1–100 (default 30). `mimeType` is optional and, when present, adds an
+exact MIME filter. The query must be sanitised before it reaches
+`DriveApp.searchFiles` (strip `'`, `"`, `\`).
+
+### Drive: single file
+
+`download` — fetch bytes, exporting Google-native files.
+
+```jsonc
+{ "fileId": "…", "maxBytes": 15728640 }
+// → { "id": "…", "name": "…", "mimeType": "application/vnd…sheet",
+//     "exportedAs": "xlsx"|null, "size": 12345, "updated": "ISO",
+//     "base64": "…" }
+```
+
+Export map (Google MIME → format). Native files are exported through the Drive
+REST endpoint — `File.getAs()` cannot produce OOXML at all, so it is not used:
+
+| Source | `exportedAs` | MIME |
+|---|---|---|
+| `…google-apps.spreadsheet` | `xlsx` | `…spreadsheetml.sheet` |
+| `…google-apps.document` | `docx` | `…wordprocessingml.document` |
+| `…google-apps.presentation` | `pptx` | `…presentationml.presentation` |
+| `…google-apps.drawing` | `png` | `image/png` |
+| `…google-apps.script` | `json` | `application/vnd.google-apps.script+json` |
+
+`maxBytes` 1..40 MiB, default 15 MiB. Exceeding it → `code:"TOO_LARGE"`.
+
+`exportFile` — same envelope, explicit target format.
+
+```jsonc
+{ "fileId": "…", "format": "pdf", "maxBytes": 15728640 }
+```
+
+Allowed `format` **depends on the source type**; an unsupported pair returns
+`code:"EXPORT"` listing what is allowed, without contacting Google:
+
+| Source | allowed `format` |
+|---|---|
+| Google Docs | `pdf`, `docx`, `txt`, `md`, `html` |
+| Google Sheets | `pdf`, `xlsx`, `csv` |
+| Google Slides | `pdf`, `pptx`, `txt` |
+| Google Drawings | `pdf` |
+| ordinary binary file | any, if it already matches that format; otherwise `EXPORT` |
+
+A non-native file already in the requested format is returned as-is with
+`exportedAs: null`.
+
+`upload` — write local bytes into Drive.
+
+```jsonc
+{ "name": "report.docx", "parentId": "…?", "mimeType": "…?",
+  "base64": "…", "overwrite": true }
+// → { "id": "…", "name": "…", "url": "…", "size": 12345,
+//     "created": false, "replaced": true, "replacedId": "…" }
+```
+
+With `overwrite: true` an existing file with the same name in `parentId` is
+**replaced by a new file and trashed**, so the returned `id` differs from
+`replacedId`. This is deliberate: `DriveApp` cannot rewrite bytes in place
+without the advanced Drive service, which needs a second manual setup step. The
+consequence — links to the replaced file stop working and sharing is not
+inherited — is a documented limitation, not a bug. Without `overwrite` a new
+file is always created (`created: true`, `replaced: false`, `replacedId: null`).
+`parentId` omitted → My Drive root.
+
+`mkdir`, `move`, `trash`
+
+```jsonc
+{ "name": "Reports", "parentId": "…?" }        // mkdir → { id, name, parentId, created, url }
+{ "fileId": "…", "folderId": "…" }             // move  → { id, name, folderId, folderName }
+{ "fileId": "…" }                              // trash → { id, trashed: true }
+```
+
+`mkdir` is idempotent: an existing child folder with that name is returned with
+`created: false`.
+
+### Sheets
+
+`list` — spreadsheets visible to the account.
+
+```jsonc
+{ "folderId": "…?", "limit": 50 }
+// → { "files": [ { id, name, url, updated } ], "folder": { id, name }? }
+```
+
+`metadata`
+
+```jsonc
+{ "spreadsheetId": "…" }
+// → { "spreadsheetId": "…", "title": "…", "url": "…",
+//     "sheets": [ { "sheetId": 0, "title": "Sheet1", "index": 0,
+//                   "rows": 1000, "columns": 26 } ] }
+```
+
+`get` / `batchGet` — read values.
+
+```jsonc
+{ "spreadsheetId": "…", "range": "Sheet1!A1:D20",
+  "maxRows": 200, "maxColumns": 30 }
+// → { "range": "Sheet1!A1:D20", "rows": 20, "columns": 4,
+//     "truncated": false, "values": [[…]] }
+```
+
+`batchGet` takes `ranges: string[]` (1–20) and returns an **array** of the `get`
+shape. Defaults: `maxRows` 200 (cap 5000), `maxColumns` 30 (cap 100).
+
+`update` — write a matrix from an anchor cell.
+
+```jsonc
+{ "spreadsheetId": "…", "range": "Sheet1!B2", "values": [[1, "x"]] }
+// → { "updatedRange": "Sheet1!B2:C3", "rows": 2, "columns": 2 }
+```
+
+Rows must be rectangular after normalisation: shorter rows are padded with `""`.
+Strings beginning with `=` are written as formulas.
+
+`append` — append after the last non-empty row.
+
+```jsonc
+{ "spreadsheetId": "…", "sheetName": "Sheet1", "values": [[1, 2]] }
+// → { "sheet": "Sheet1", "appendedRows": 1, "startRow": 43 }
+```
+
+Rows are inserted when the sheet's grid is exhausted.
+
+`clear` — clear contents, keep formatting.
+
+```jsonc
+{ "spreadsheetId": "…", "range": "Sheet1!A2:C100" }
+// → { "cleared": "Sheet1!A2:C100" }
+```
+
+`create` — new spreadsheet, optionally filed.
+
+```jsonc
+{ "name": "Budget", "folderId": "…?" }
+// → { "spreadsheetId": "…", "title": "Budget", "url": "…" }
+```
+
+`addSheet`
+
+```jsonc
+{ "spreadsheetId": "…", "title": "Q1" }
+// → { "sheetId": 123, "title": "Q1" }
+```
+
+### Docs
+
+`docInfo` — structure summary.
+
+```jsonc
+{ "documentId": "…" }
+// → { "id": "…", "title": "…", "url": "…",
+//     "paragraphs": 42, "tables": 1, "lists": 0, "words": 812 }
+```
+
+`docRead` — plain text.
+
+```jsonc
+{ "documentId": "…", "maxChars": 20000 }
+// → { "id": "…", "title": "…", "text": "…", "chars": 1200,
+//     "truncated": false }
+```
+
+`text` preserves paragraph boundaries as `\n`, tables as tab-separated rows.
+`maxChars` 1..200000, default 20000; truncation sets `truncated: true`.
+
+`docEdit` — find and replace across the document body, headers and footers.
+
+```jsonc
+{ "documentId": "…",
+  "replacements": [ { "find": "{{client}}", "replace": "ACME", "matchCase": true } ] }
+// → { "id": "…", "title": "…", "results": [ { "find": "…", "replaced": 3 } ],
+//     "total": 3 }
+```
+
+Each replacement is applied to every occurrence (`DocumentApp` replaced all).
+`matchCase` defaults to `true`. `find` must be non-empty; an empty `replace`
+deletes the matches. Replacement is literal — no regex.
+
+Matching happens inside a single text run. A phrase that Google itself split
+across formatting boundaries (for example the first word bold and the rest not)
+may not match; in that case edit the document or use a shorter anchor. `results`
+is therefore truthful about what was actually replaced, and `total: 0` means
+"nothing matched", not "nothing tried".
+
+`docAppend` — append blocks to the end of the body.
+
+```jsonc
+{ "documentId": "…",
+  "blocks": [
+    { "type": "heading",   "text": "Summary", "level": 1 },
+    { "type": "paragraph", "text": "Revenue grew 12%." },
+    { "type": "bullet",    "items": ["one", "two"] },
+    { "type": "table",     "rows": [["a", "b"], ["1", "2"]] },
+    { "type": "pageBreak" }
+  ] }
+// → { "id": "…", "appended": 5 }
+```
+
+`level` is 1–6 (default 1). `appended` counts created top-level elements.
+Appending always goes to the end of the body, never into a table or list.
+
+`docCreate` — new document, optionally pre-filled.
+
+```jsonc
+{ "name": "Contract", "folderId": "…?", "blocks": [ …same as docAppend… ] }
+// → { "id": "…", "title": "Contract", "url": "…", "appended": 2 }
+```
+
+## Error codes
+
+| `code` | Meaning |
+|---|---|
+| `TOKEN` | shared token mismatch |
+| `NOT_FOUND` | id does not resolve, or the account cannot see it |
+| `BAD_REQUEST` | missing or malformed parameter |
+| `TOO_LARGE` | payload would exceed the response limit |
+| `LIMIT` | Google quota or script timeout |
+| `EXPORT` | Google refused the requested export format for this file type |
+
+`error` stays human-readable and is shown to the model verbatim; `code` lets the
+client react without string matching.
+
+## Compatibility
+
+`version` in `ping` is the script's own version. The client requires
+`version >= 2.0.0` for Docs actions; against a v1 script it still offers Drive
+and Sheets tools and reports Docs as unavailable rather than failing every call.

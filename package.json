@@ -1,0 +1,60 @@
+{
+  "name": "@amov87/dsh-googledrive",
+  "version": "1.0.1",
+  "description": "Google Drive, Docs and Sheets tools for DeepSeek Harness — through your own Apps Script web app, with no Google Cloud project and no OAuth.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "test": "node test/tools.test.mjs",
+    "check": "node --check index.js && node --check lib/bridge.js && node --check lib/tools.js && node --check lib/paths.js && node --check lib/runtime.js",
+    "release:check": "node scripts/publish.mjs --check",
+    "release:dry": "node scripts/publish.mjs --dry-run",
+    "release": "node scripts/publish.mjs"
+  },
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "lib/bridge.js",
+    "lib/tools.js",
+    "lib/paths.js",
+    "lib/runtime.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "apps-script/Code.gs",
+    "apps-script/selftest.gs",
+    "apps-script/README.md",
+    "docs/*.md",
+    "skills/*/SKILL.md",
+    "README.md",
+    "PROTOCOL.md",
+    "PUBLISHING.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "deepseek",
+    "google-drive",
+    "google-docs",
+    "google-sheets",
+    "apps-script",
+    "cordis-plugin"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}
