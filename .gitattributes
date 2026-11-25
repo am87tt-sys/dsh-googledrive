@@ -1,0 +1,7 @@
+# Нормализация переводов строк в репозитории.
+# Файлы хранятся с LF, а Windows-скрипты отдаются с CRLF: иначе git на Windows
+# переписывает файлы при каждом касании и шумит предупреждениями.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
