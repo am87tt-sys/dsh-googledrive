@@ -278,6 +278,23 @@ Matrices are shaped like `values` from `get`. Caps: `maxRows` 1–1000 (default 
 failing. `merges` uses absolute 1-based sheet coordinates and lists only merges that
 intersect the requested range.
 
+Two honest notes about what Google actually reports, both verified against a live
+account:
+
+- **`horizontalAlignments` is `null` for automatic alignment.** Google returns
+  `general`, `general-left` or `general-right` for cells whose alignment was never
+  set explicitly. Those strings cannot be applied back through `styleApply`, so the
+  bridge normalises them to `null`; a client copying formatting therefore does not
+  try to "set general". Explicit values stay as `left`, `center`, `right`.
+- **Defaults come back as real values.** A cell that was never formatted reports
+  `backgrounds: "#ffffff"`, `fontFamilies: "arial,sans,sans-serif"`,
+  `verticalAlignments: "bottom"`, `wraps: "overflow"` and
+  `numberFormats: "0.###############"`. These are defaults, not styling decisions.
+  Applying them back is harmless (the look does not change), but a caller that wants
+  to know whether something *was* styled should compare against these values rather
+  than expecting `null`. `null` appears only where Apps Script itself returns an
+  empty value, such as an unset `tabColor`.
+
 #### `styleApply` — set the look
 
 ```jsonc

@@ -999,6 +999,14 @@ const VERTICAL_ALIGNMENTS = { top: true, middle: true, bottom: true };
 const WRAPS = { overflow: true, wrap: true, clip: true };
 const MERGE_MODES = { all: true, across: true, vertically: true, none: true };
 
+/**
+ * Google отдаёт авто-выравнивание как «general», «general-left», «general-right».
+ * Это не значение, которое можно выставить, — это отсутствие явного выравнивания,
+ * поэтому в styleRead оно превращается в null, иначе копирование оформления между
+ * файлами пыталось бы применить «general» и падало на валидации.
+ */
+const GENERAL_ALIGNMENTS = { general: true, 'general-left': true, 'general-right': true };
+
 // styleRead: 100×20 по умолчанию, 1000×50 максимум (PROTOCOL.md).
 const STYLE_READ_ROWS = 100;
 const STYLE_READ_COLUMNS = 20;
@@ -1067,7 +1075,7 @@ function styleBlock_(range) {
     fontItalics: styleMatrix_(range, 'getFontStyles', rows, columns, styleItalic_),
     fontUnderlines: lines.underlines,
     fontStrikethroughs: lines.strikethroughs,
-    horizontalAlignments: styleMatrix_(range, 'getHorizontalAlignments', rows, columns, styleLowerText_),
+    horizontalAlignments: styleMatrix_(range, 'getHorizontalAlignments', rows, columns, styleAlignment_),
     verticalAlignments: styleMatrix_(range, 'getVerticalAlignments', rows, columns, styleLowerText_),
     wraps: styleWrapMatrix_(range, rows, columns),
     numberFormats: styleMatrix_(range, 'getNumberFormats', rows, columns, styleText_),
@@ -1686,6 +1694,16 @@ function copyStyleAcrossSpreadsheets_(sourceRange, targetRange) {
   };
 }
 
+/** Можно ли выставить это значение через styleApply (иначе это «значение по умолчанию»). */
+function styleValueSupported_(field, value) {
+  var text = styleText_(value);
+  if (text === null) return true;
+  var lower = text.toLowerCase();
+  if (field === 'horizontalAlignment') return HORIZONTAL_ALIGNMENTS[lower] === true;
+  if (field === 'verticalAlignment') return VERTICAL_ALIGNMENTS[lower] === true;
+  if (field === 'wrap') return WRAPS[lower] === true;
+  return true;
+}
 /** Применяет один прямоугольный блок стиля к приёмнику (по вызову на поле). */
 function applyStyleBlock_(sheet, targetRange, block) {
   var range = sheet.getRange(
@@ -1702,6 +1720,9 @@ function applyStyleBlock_(sheet, targetRange, block) {
     if (!hasOwn_(block.style, field)) continue;
     var value = block.style[field];
     if (value === null) continue;
+    // Значение, которым Google обозначает «по умолчанию», выставить нельзя —
+    // пропускаем, чтобы перенос между файлами не падал на валидации styleApply.
+    if (!styleValueSupported_(field, value)) continue;
     applyStyleField_(range, field, value);
     applied += 1;
   }
@@ -2094,6 +2115,15 @@ function styleNumber_(value) {
 }
 
 /** Строковое свойство в нижнем регистре (выравнивания). */
+/**
+ * Выравнивание по горизонтали: нижний регистр, авто-выравнивание → null.
+ * См. GENERAL_ALIGNMENTS — «general» нельзя выставить через styleApply.
+ */
+function styleAlignment_(value) {
+  var text = styleLowerText_(value);
+  if (text === null) return null;
+  return GENERAL_ALIGNMENTS[text] === true ? null : text;
+}
 function styleLowerText_(value) {
   var text = styleText_(value);
   return text === null ? null : text.toLowerCase();
