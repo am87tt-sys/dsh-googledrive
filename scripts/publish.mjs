@@ -146,6 +146,12 @@ function heading(title) {
  * command when the script is not where a stock Node installation puts it.
  */
 function locateNpm() {
+  // Inside `npm run …` npm points at its own CLI — use that exact copy, so the
+  // nested call cannot pick a different Node or a stale global install.
+  const fromEnvironment = process.env.npm_execpath
+  if (typeof fromEnvironment === 'string' && fromEnvironment.endsWith('.js') && existsSync(fromEnvironment)) {
+    return fromEnvironment
+  }
   const cli = path.join(path.dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js')
   return existsSync(cli) ? cli : undefined
 }
@@ -168,15 +174,21 @@ function runNpm(args, options = {}) {
  */
 function run(command, args, options = {}) {
   const isWindows = process.platform === 'win32'
-  const executable = isWindows && command === 'npm' ? 'npm.cmd' : command
+  let executable = command
+  let argv = args
+  if (isWindows && command === 'npm') {
+    // npm.cmd is a batch file, so it needs a command interpreter — but not
+    // `shell: true`, which concatenates arguments (Node warns about it) and
+    // mangles quoting. The interpreter is started explicitly instead.
+    executable = process.env.ComSpec ?? 'cmd.exe'
+    argv = ['/d', '/s', '/c', 'npm.cmd', ...args]
+  }
   let result
   try {
-    result = spawnSync(executable, args, {
+    result = spawnSync(executable, argv, {
       cwd: ROOT,
       stdio: options.capture === true ? 'pipe' : 'inherit',
       encoding: 'utf8',
-      // npm.cmd is a batch file on Windows; other executables need no shell.
-      shell: isWindows && command === 'npm',
       env: process.env,
     })
   } catch (error) {
@@ -369,15 +381,28 @@ else if (syntaxFailures === 0) warn('синтаксис не проверялс�
 heading('Имя в реестре')
 
 let npmUser
+let whoamiProblem
 try {
-  const whoami = run('npm', ['whoami'], { capture: true })
-  if (whoami.spawnError === undefined && whoami.status === 0) npmUser = whoami.stdout.trim()
-} catch {
-  npmUser = undefined
+  const whoami = runNpm(['whoami'], { capture: true })
+  if (whoami.spawnError !== undefined) {
+    whoamiProblem = `процесс не запускается: ${String(whoami.spawnError.code ?? whoami.spawnError.message)}`
+  } else if (whoami.status === 0) {
+    npmUser = whoami.stdout.trim()
+  } else {
+    // npm's own last line distinguishes "not logged in" (ENEEDAUTH) from a
+    // network or registry failure; hiding it turns a one-minute fix into a hunt.
+    const lines = `${whoami.stderr}\n${whoami.stdout}`
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+    whoamiProblem = lines.at(-1) ?? `npm вернул код ${whoami.status}`
+  }
+} catch (error) {
+  whoamiProblem = String(error?.message ?? error)
 }
 
 if (npmUser === undefined || npmUser.length === 0) {
-  warn('npm не авторизован: выполните `npm login` перед публикацией')
+  warn(`npm не авторизован (${whoamiProblem ?? 'причина неизвестна'}): выполните \`npm login\` перед публикацией`)
 } else {
   pass(`вошли как ${npmUser}`)
 }
