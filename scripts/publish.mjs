@@ -389,13 +389,17 @@ try {
   } else if (whoami.status === 0) {
     npmUser = whoami.stdout.trim()
   } else {
-    // npm's own last line distinguishes "not logged in" (ENEEDAUTH) from a
-    // network or registry failure; hiding it turns a one-minute fix into a hunt.
-    const lines = `${whoami.stderr}\n${whoami.stdout}`
+    // npm prints the useful line ("code ENEEDAUTH", "need auth …") early and a
+    // debug-log path last, so the last line is the least informative one.
+    const text = `${whoami.stderr}\n${whoami.stdout}`
+    const code = /npm (?:error|ERR!) code ([A-Z0-9_]+)/.exec(text)?.[1]
+    const message = text
       .split('\n')
       .map((line) => line.trim())
-      .filter((line) => line.length > 0)
-    whoamiProblem = lines.at(-1) ?? `npm вернул код ${whoami.status}`
+      .filter((line) => line.startsWith('npm error') && !/a complete log/i.test(line))
+      .map((line) => line.replace(/^npm error\s*/, ''))
+      .find((line) => line.length > 0 && !/^code [A-Z0-9_]+$/.test(line))
+    whoamiProblem = [code, message].filter(Boolean).join(': ') || `npm вернул код ${whoami.status}`
   }
 } catch (error) {
   whoamiProblem = String(error?.message ?? error)
