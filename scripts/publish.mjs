@@ -399,7 +399,10 @@ try {
       .filter((line) => line.startsWith('npm error') && !/a complete log/i.test(line))
       .map((line) => line.replace(/^npm error\s*/, ''))
       .find((line) => line.length > 0 && !/^code [A-Z0-9_]+$/.test(line))
-    whoamiProblem = [code, message].filter(Boolean).join(': ') || `npm вернул код ${whoami.status}`
+    whoamiProblem =
+      code !== undefined
+        ? `${code}${message === undefined ? '' : ' — ' + message}`
+        : (message ?? `npm вернул код ${whoami.status}`)
   }
 } catch (error) {
   whoamiProblem = String(error?.message ?? error)
