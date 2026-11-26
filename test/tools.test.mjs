@@ -45,7 +45,7 @@ let runtime
 before(async () => {
   downloadRoot = await mkdtemp(path.join(tmpdir(), 'dsh-drive-test-'))
   process.env.DSH_DRIVE_DOWNLOAD_DIR = downloadRoot
-  bridge = await startMockBridge()
+  bridge = await startMockBridge({ formatCapability: true })
   runtime = createRuntime({
     options: { bridgeUrl: bridge.url, bridgeToken: 'test-token', timeoutMs: 8000 },
     getCredentials: () => fakeCredentialStore(),
@@ -91,15 +91,25 @@ describe('tool definitions', () => {
       'gdrive_mkdir',
       'gdrive_move',
       'gdrive_ping',
+      'gdrive_rename',
       'gdrive_setup',
       'gdrive_sheet_add',
       'gdrive_sheet_append',
       'gdrive_sheet_batch_read',
       'gdrive_sheet_clear',
+      'gdrive_sheet_copy_style',
       'gdrive_sheet_create',
+      'gdrive_sheet_delete',
+      'gdrive_sheet_dimensions',
+      'gdrive_sheet_duplicate',
+      'gdrive_sheet_format',
       'gdrive_sheet_list',
+      'gdrive_sheet_merge',
       'gdrive_sheet_meta',
       'gdrive_sheet_read',
+      'gdrive_sheet_rename',
+      'gdrive_sheet_style_apply',
+      'gdrive_sheet_style_read',
       'gdrive_sheet_write',
       'gdrive_status',
       'gdrive_trash',
@@ -126,8 +136,8 @@ describe('health', () => {
   it('pings the bridge', async () => {
     const data = await run('gdrive_ping')
     assert.equal(data.account, 'tester@example.com')
-    assert.equal(data.version, '2.0.0')
-    assert.deepEqual(data.capabilities, { drive: true, sheets: true, docs: true })
+    assert.equal(data.version, '3.0.0')
+    assert.deepEqual(data.capabilities, { drive: true, sheets: true, docs: true, format: true, manage: true })
   })
 
   it('reports configuration without leaking the token', async () => {
@@ -472,5 +482,179 @@ describe('local path helpers', () => {
   it('resolves a default download directory', () => {
     assert.equal(defaultDownloadDir('C:/x'), path.resolve('C:/x'))
     assert.ok(defaultDownloadDir('').length > 0)
+  })
+})
+
+describe('sheets formatting', () => {
+  it('reads the current look of a range', async () => {
+    const data = await run('gdrive_sheet_style_read', { spreadsheetId: 'sheet-1', range: 'Sheet1!A1:C2' })
+    assert.equal(data.range, 'A1:C2')
+    assert.equal(data.sheet.freezeRows, 1)
+    assert.deepEqual(data.merges, [{ row: 1, column: 1, numRows: 1, numColumns: 3 }])
+    assert.equal(data.style.backgrounds.length, 2)
+    assert.equal(data.style.backgrounds[0][0], '#eeeeee')
+    assert.equal(data.style.backgrounds[1][0], null, 'вторая строка без заливки — null, а не ""')
+    assert.equal(data.style.fontBolds[0][0], true)
+    assert.equal(data.style.fontBolds[1][0], false)
+    assert.equal(data.style.numberFormats[0][0], '#,##0.00')
+    assert.equal(data.truncated, false)
+  })
+
+  it('marks a matrix truncated instead of failing at the caps', async () => {
+    const data = await run('gdrive_sheet_style_read', {
+      spreadsheetId: 'sheet-1',
+      range: 'Sheet1!A1:Z100',
+      maxRows: 2,
+      maxColumns: 3,
+    })
+    assert.equal(data.truncated, true)
+    assert.equal(data.style.backgrounds.length, 2)
+    assert.equal(data.style.backgrounds[0].length, 3)
+  })
+
+  it('applies a style and reports which fields were sent', async () => {
+    const data = await run('gdrive_sheet_style_apply', {
+      spreadsheetId: 'sheet-1',
+      range: 'Sheet1!A1:C1',
+      style: { background: '#1f4e78', fontColor: '#ffffff', bold: true, numberFormat: 'currency' },
+    })
+    assert.deepEqual(data.applied, ['background', 'fontColor', 'bold', 'numberFormat'])
+    assert.equal(data.updatedRange, 'A1:C1')
+    assert.deepEqual(bridge.state.styles.at(-1).style, {
+      background: '#1f4e78',
+      fontColor: '#ffffff',
+      bold: true,
+      numberFormat: 'currency',
+    })
+  })
+
+  it('merges and splits cells', async () => {
+    const merged = await run('gdrive_sheet_merge', { spreadsheetId: 'sheet-1', range: 'Sheet1!A1:C1', mode: 'all' })
+    assert.equal(merged.changed, true)
+    const split = await run('gdrive_sheet_merge', { spreadsheetId: 'sheet-1', range: 'Sheet1!A1:C1', mode: 'none' })
+    assert.equal(split.mode, 'none')
+    assert.equal(bridge.state.merges.length, 2)
+  })
+
+  it('sets column widths and row heights', async () => {
+    const data = await run('gdrive_sheet_dimensions', {
+      spreadsheetId: 'sheet-1',
+      sheetName: 'Sheet1',
+      columns: [{ index: 1, width: 140 }, { index: 2, fit: true }],
+      rows: [{ index: 1, height: 40 }],
+    })
+    assert.equal(data.columns[0].width, 140)
+    assert.equal(data.columns[1].width, 96, 'fit даёт вычисленную ширину')
+    assert.equal(data.rows[0].height, 40)
+  })
+
+  it('copies formatting inside one spreadsheet through Google paste', async () => {
+    const data = await run('gdrive_sheet_copy_style', {
+      spreadsheetId: 'sheet-1',
+      sourceRange: 'Sheet1!B2:C11',
+      targetRange: 'Sheet1!E2:F11',
+    })
+    assert.equal(data.mode, 'copyTo')
+    assert.equal(data.cells, 20)
+  })
+
+  it('falls back to read-and-apply across spreadsheets', async () => {
+    const data = await run('gdrive_sheet_copy_style', {
+      spreadsheetId: 'sheet-1',
+      sourceSpreadsheetId: 'sheet-2',
+      sourceRange: 'Sheet1!A1:B2',
+      targetRange: 'Sheet1!D1:E2',
+    })
+    assert.equal(data.mode, 'readAndApply')
+    assert.equal(bridge.state.copies.at(-1).sameSheet, false)
+  })
+
+  it('sets sheet-level formatting', async () => {
+    const data = await run('gdrive_sheet_format', {
+      spreadsheetId: 'sheet-1',
+      tabColor: '#ff0000',
+      freezeColumns: 2,
+      gridlinesHidden: true,
+    })
+    assert.equal(data.tabColor, '#ff0000')
+    assert.equal(data.freezeColumns, 2)
+    assert.equal(data.gridlinesHidden, true)
+  })
+})
+
+describe('sheet management', () => {
+  it('renames a tab and reports the previous name', async () => {
+    const data = await run('gdrive_sheet_rename', { spreadsheetId: 'sheet-1', sheetName: 'Второй', newName: 'Февраль' })
+    assert.equal(data.title, 'Февраль')
+    assert.equal(data.renamedFrom, 'Второй')
+  })
+
+  it('refuses a name another tab already uses', async () => {
+    await assert.rejects(
+      () => run('gdrive_sheet_rename', { spreadsheetId: 'sheet-1', sheetName: 'Февраль', newName: 'Sheet1' }),
+      /уже есть/,
+    )
+  })
+
+  it('duplicates a tab with its formatting', async () => {
+    const data = await run('gdrive_sheet_duplicate', { spreadsheetId: 'sheet-1', sheetName: 'Sheet1', newName: 'Март' })
+    assert.equal(data.title, 'Март')
+    assert.equal(data.copiedFrom, 'Sheet1')
+    assert.ok(bridge.state.tabs.some((tab) => tab.title === 'Март'))
+  })
+
+  it('refuses to duplicate onto an existing name', async () => {
+    await assert.rejects(
+      () => run('gdrive_sheet_duplicate', { spreadsheetId: 'sheet-1', sheetName: 'Sheet1', newName: 'Март' }),
+      /уже есть/,
+    )
+  })
+
+  it('requires confirm before deleting a tab', async () => {
+    await assert.rejects(
+      () => run('gdrive_sheet_delete', { spreadsheetId: 'sheet-1', sheetName: 'Март' }),
+      /confirm/,
+    )
+  })
+
+  it('deletes a tab once confirmed', async () => {
+    const data = await run('gdrive_sheet_delete', { spreadsheetId: 'sheet-1', sheetName: 'Март', confirm: true })
+    assert.equal(data.deleted, true)
+    assert.ok(!bridge.state.tabs.some((tab) => tab.title === 'Март'))
+  })
+
+  it('renames a Drive file without touching its id', async () => {
+    const data = await run('gdrive_rename', { fileId: 'file-1', name: 'новое.docx' })
+    assert.equal(data.name, 'новое.docx')
+    assert.equal(data.previousName, 'старое.docx')
+    assert.equal(data.kind, 'file')
+    assert.equal(bridge.state.renames.at(-1).name, 'новое.docx')
+  })
+})
+
+describe('capability gating', () => {
+  it('explains an older deployment instead of firing an unknown action', async () => {
+    const legacy = await startMockBridge({ formatCapability: false })
+    try {
+      const legacyRuntime = createRuntime({
+        options: { bridgeUrl: legacy.url, bridgeToken: 'test-token', timeoutMs: 8000 },
+        getCredentials: () => fakeCredentialStore(),
+        getWorkingDirectory: () => downloadRoot,
+        logger: {},
+      })
+      const legacyTools = createToolDefinitions({ ...legacyRuntime, log: () => {} })
+      const styleApply = legacyTools.find((definition) => definition.name === 'gdrive_sheet_style_apply')
+      await assert.rejects(
+        () => styleApply.execute({ spreadsheetId: 's', range: 'A1', style: { bold: true } }, { signal: AbortSignal.timeout(8000) }),
+        /нет поддержки «format»/,
+      )
+      // Reads still work: the failure is scoped to the formatting action set.
+      const ping = await legacyTools
+        .find((definition) => definition.name === 'gdrive_ping')
+        .execute({}, { signal: AbortSignal.timeout(8000) })
+      assert.equal(JSON.parse(ping.content[0].text).version, '2.0.0')
+    } finally {
+      await legacy.close()
+    }
   })
 })

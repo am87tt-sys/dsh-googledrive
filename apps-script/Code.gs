@@ -1,8 +1,9 @@
 /**
  * ============================================================================
  *  DSH Google Drive connector — серверная половина (Google Apps Script)
- *  Версия 2.0.0. Контракт: ../PROTOCOL.md (v2). Это ЕДИНСТВЕННЫЙ файл,
- *  который нужно вставить в редактор script.google.com.
+ *  Версия 3.0.0. Контракт: ../PROTOCOL.md (v2 + раздел «Sheets: оформление
+ *  (v3)»). Это ЕДИНСТВЕННЫЙ файл, который нужно вставить в редактор
+ *  script.google.com.
  * ============================================================================
  *
  *  Что это.
@@ -60,13 +61,26 @@
  *     (обычный случай); совпадение, разорванное по формату на два прогона, не
  *     найдено. Зато results[].replaced точен, а «$» в замене не является
  *     ссылкой на группу.
+ *   • copyStyle в режиме readAndApply не переносит заметки, условное
+ *     форматирование и проверку данных: в Apps Script их нельзя прочитать как
+ *     оформление диапазона. Цвета, шрифты, выравнивание, форматы чисел, слияния
+ *     и ширины столбцов переносятся. При разных размерах диапазонов стиль
+ *     источника повторяется по периодам, а слияния кладутся один раз со
+ *     смещением от левого верхнего угла.
+ *   • Подчёркивание и зачёркивание в Apps Script — одно свойство fontLine.
+ *     Комбинация ставится значением 'underline+line-through' (Sheets его
+ *     понимает); если сборка откажет, остаётся только подчёркивание.
+ *   • copyStyle (readAndApply) применяет оформление прямоугольными блоками
+ *     одинаковой сигнатуры: 200×50 однородного стиля — 13 вызовов сеттеров, а не
+ *     10 000 (лимит Apps Script — 6 минут). На сверхпёстром источнике (больше
+ *     1500 блоков) возвращается LIMIT, чтобы не упасть по таймауту.
  * ============================================================================
  */
 
 // ── Константы ───────────────────────────────────────────────────────────────
 // Токен должен совпадать с настройками плагина. Сгенерировать: README.md.
 const TOKEN = 'CHANGE_ME_GENERATE_A_RANDOM_32_HEX';
-const SCRIPT_VERSION = '2.0.0';
+const SCRIPT_VERSION = '3.0.0';
 const MAX_RESPONSE_BYTES = 20 * 1024 * 1024;
 const MAX_EXPORT_BYTES = 40 * 1024 * 1024;
 
@@ -225,7 +239,9 @@ function tokenMatches(given) {
 
 /**
  * handle(action, params) → data (без конверта ok).
- * Полный набор действий PROTOCOL.md v2.
+ * Полный набор действий PROTOCOL.md: v2 (Drive, Таблицы, Документы) плюс
+ * v3 «Sheets: оформление» — styleRead, styleApply, merge, dimensions,
+ * copyStyle, sheetFormat.
  */
 function handle(action, p) {
   p = p || {};
@@ -270,6 +286,28 @@ function handle(action, p) {
       return createSpreadsheet(p);
     case 'addSheet':
       return addSheet(p);
+    // Таблицы: оформление (v3)
+    case 'styleRead':
+      return styleRead(p);
+    case 'styleApply':
+      return styleApply(p);
+    case 'merge':
+      return mergeCells(p);
+    case 'dimensions':
+      return dimensions(p);
+    case 'copyStyle':
+      return copyStyle(p);
+    case 'sheetFormat':
+      return sheetFormat(p);
+    // Таблицы: управление листами и переименование файлов (v3)
+    case 'renameSheet':
+      return renameSheet(p);
+    case 'deleteSheet':
+      return deleteSheet(p);
+    case 'duplicateSheet':
+      return duplicateSheet(p);
+    case 'rename':
+      return renameItem(p);
     // Документы
     case 'docInfo':
       return docInfo(p);
@@ -306,7 +344,7 @@ function ping() {
     account: account,
     timezone: timezone,
     time: new Date().toISOString(),
-    capabilities: { drive: true, sheets: true, docs: true },
+    capabilities: { drive: true, sheets: true, docs: true, format: true, manage: true },
   };
 }
 
@@ -897,6 +935,1202 @@ function addSheet(p) {
     }
     return { sheetId: sheet.getSheetId(), title: sheet.getName() };
   });
+}
+
+// ── Оформление (v3) ─────────────────────────────────────────────────────────
+//
+// Шесть действий PROTOCOL.md, раздел «Sheets: оформление (v3)»: styleRead,
+// styleApply, merge, dimensions, copyStyle, sheetFormat. Значения и формулы они
+// не трогают: оформление диапазона накладывается поверх содержимого.
+
+// Канонический порядок полей styleApply: он же — порядок массива `applied`
+// и порядок матриц в styleRead.style (PROTOCOL.md, «Sheets: оформление (v3)»).
+const STYLE_FIELDS = [
+  'background',
+  'fontColor',
+  'fontFamily',
+  'fontSize',
+  'bold',
+  'italic',
+  'underline',
+  'strikethrough',
+  'horizontalAlignment',
+  'verticalAlignment',
+  'wrap',
+  'numberFormat',
+  'note',
+];
+
+// Поле styleApply → имя его матрицы в styleRead.style (единственное число ↔
+// множественное). У `note` матрицы нет: заметки styleRead не читает.
+const STYLE_MATRICES = {
+  background: 'backgrounds',
+  fontColor: 'fontColors',
+  fontFamily: 'fontFamilies',
+  fontSize: 'fontSizes',
+  bold: 'fontBolds',
+  italic: 'fontItalics',
+  underline: 'fontUnderlines',
+  strikethrough: 'fontStrikethroughs',
+  horizontalAlignment: 'horizontalAlignments',
+  verticalAlignment: 'verticalAlignments',
+  wrap: 'wraps',
+  numberFormat: 'numberFormats',
+};
+
+// Явным null очищаются только эти поля (PROTOCOL: «null clears the property»).
+const STYLE_NULLABLE = { background: true, fontColor: true, note: true };
+
+// Псевдонимы numberFormat → реальный формат Google Таблиц.
+const NUMBER_FORMAT_ALIASES = {
+  number: '#,##0.00',
+  integer: '0',
+  currency: '#,##0.00 [$₽-ru-RU]',
+  percent: '0.0%',
+  date: 'dd.mm.yyyy',
+  datetime: 'dd.mm.yyyy hh:mm',
+  time: 'hh:mm',
+  text: '@',
+};
+
+// Допустимые значения выравниваний и переноса в styleApply.
+const HORIZONTAL_ALIGNMENTS = { left: true, center: true, right: true };
+const VERTICAL_ALIGNMENTS = { top: true, middle: true, bottom: true };
+const WRAPS = { overflow: true, wrap: true, clip: true };
+const MERGE_MODES = { all: true, across: true, vertically: true, none: true };
+
+// styleRead: 100×20 по умолчанию, 1000×50 максимум (PROTOCOL.md).
+const STYLE_READ_ROWS = 100;
+const STYLE_READ_COLUMNS = 20;
+const STYLE_READ_MAX_ROWS = 1000;
+const STYLE_READ_MAX_COLUMNS = 50;
+
+// dimensions: не больше 200 записей в каждом списке (PROTOCOL.md).
+const DIMENSION_MAX_ENTRIES = 200;
+
+// copyStyle (readAndApply): предохранитель от 6-минутного лимита Apps Script.
+// Каждый блок — это до 12 вызовов сеттеров, поэтому 1500 блоков ≈ 18 000
+// вызовов: больше уже не гарантирует уложиться в лимит.
+const COPY_STYLE_MAX_BLOCKS = 1500;
+
+// ── styleRead: текущий вид диапазона ────────────────────────────────────────
+
+/**
+ * styleRead {spreadsheetId, range, maxRows?, maxColumns?} → матрицы текущего
+ * оформления, слияния диапазона и вид листа.
+ *
+ * Значения не читаются: только оформление. Размер матриц ограничен
+ * (100×20 по умолчанию, 1000×50 максимум), превышение выставляет truncated,
+ * а не ошибку.
+ */
+function styleRead(p) {
+  return withLock(function () {
+    var ss = openSpreadsheet(p.spreadsheetId);
+    var range = sheetRange(ss, requiredString(p.range, 'range'));
+    var rowLimit = intParam(p.maxRows, STYLE_READ_ROWS, 1, STYLE_READ_MAX_ROWS);
+    var columnLimit = intParam(p.maxColumns, STYLE_READ_COLUMNS, 1, STYLE_READ_MAX_COLUMNS);
+    var rows = range.getNumRows();
+    var columns = range.getNumColumns();
+    var sheet = range.getSheet();
+    var look = sheetLook_(sheet);
+    return {
+      range: range.getA1Notation(),
+      truncated: rows > rowLimit || columns > columnLimit,
+      sheet: {
+        title: sheet.getName(),
+        tabColor: look.tabColor,
+        freezeRows: look.freezeRows,
+        freezeColumns: look.freezeColumns,
+        gridlinesHidden: look.gridlinesHidden,
+      },
+      merges: mergesIntersecting_(range),
+      style: capStyleBlock_(styleBlock_(range), rowLimit, columnLimit),
+    };
+  });
+}
+
+/**
+ * Матрицы оформления диапазона ровно того же размера, что и сам диапазон.
+ * Пустые и null-значения нормализуются в null (не в «»): PROTOCOL.md требует
+ * именно null, чтобы клиент отличал «свойства нет» от пустой строки.
+ */
+function styleBlock_(range) {
+  var rows = range.getNumRows();
+  var columns = range.getNumColumns();
+  var lines = styleLineMatrices_(range, rows, columns);
+  return {
+    backgrounds: styleMatrix_(range, 'getBackgrounds', rows, columns, styleText_),
+    fontColors: styleMatrix_(range, 'getFontColors', rows, columns, styleText_),
+    fontFamilies: styleMatrix_(range, 'getFontFamilies', rows, columns, styleText_),
+    fontSizes: styleMatrix_(range, 'getFontSizes', rows, columns, styleNumber_),
+    fontBolds: styleMatrix_(range, 'getFontWeights', rows, columns, styleBold_),
+    fontItalics: styleMatrix_(range, 'getFontStyles', rows, columns, styleItalic_),
+    fontUnderlines: lines.underlines,
+    fontStrikethroughs: lines.strikethroughs,
+    horizontalAlignments: styleMatrix_(range, 'getHorizontalAlignments', rows, columns, styleLowerText_),
+    verticalAlignments: styleMatrix_(range, 'getVerticalAlignments', rows, columns, styleLowerText_),
+    wraps: styleWrapMatrix_(range, rows, columns),
+    numberFormats: styleMatrix_(range, 'getNumberFormats', rows, columns, styleText_),
+  };
+}
+
+/** Обрезает матрицы styleBlock_ до rowLimit×columnLimit для styleRead. */
+function capStyleBlock_(style, rowLimit, columnLimit) {
+  var capped = {};
+  var names = Object.keys(style);
+  for (var i = 0; i < names.length; i++) {
+    var name = names[i];
+    capped[name] = style[name].slice(0, rowLimit).map(function (row) {
+      return row.slice(0, columnLimit);
+    });
+  }
+  return capped;
+}
+
+/**
+ * Сырая матрица range[method]() размером rows×columns. Метод вызывается
+ * защищённо: у разных сборок Apps Script набор геттеров отличается (например,
+ * getWrapStrategies против getWraps), а падение одного геттера не должно ронять
+ * весь styleRead.
+ */
+function styleRawMatrix_(range, method, rows, columns) {
+  var matrix = null;
+  try {
+    var getter = range[method];
+    if (typeof getter === 'function') matrix = getter.call(range);
+  } catch (err) {
+    matrix = null;
+  }
+  var out = blankMatrix_(rows, columns);
+  if (!matrix) return out;
+  for (var r = 0; r < rows && r < matrix.length; r++) {
+    var sourceRow = matrix[r];
+    if (!sourceRow) continue;
+    for (var c = 0; c < columns && c < sourceRow.length; c++) out[r][c] = sourceRow[c];
+  }
+  return out;
+}
+
+/** Матрица с нормализацией каждого значения через mapper. */
+function styleMatrix_(range, method, rows, columns, mapper) {
+  var raw = styleRawMatrix_(range, method, rows, columns);
+  var out = blankMatrix_(rows, columns);
+  for (var r = 0; r < rows; r++) {
+    for (var c = 0; c < columns; c++) out[r][c] = mapper(raw[r][c]);
+  }
+  return out;
+}
+
+/**
+ * Перенос текста: в одних сборках это getWrapStrategies() (WRAP/CLIP/OVERFLOW),
+ * в других — getWraps()/getWrap() (булево). Пробуем по очереди и приводим всё
+ * к нижнему регистру: 'wrap', 'clip', 'overflow'.
+ */
+function styleWrapMatrix_(range, rows, columns) {
+  var raw = styleRawMatrix_(range, 'getWrapStrategies', rows, columns);
+  if (!matrixHasValue_(raw)) {
+    var legacy = styleRawMatrix_(range, 'getWraps', rows, columns);
+    if (!matrixHasValue_(legacy)) legacy = styleRawMatrix_(range, 'getWrap', rows, columns);
+    if (matrixHasValue_(legacy)) raw = legacy;
+  }
+  var out = blankMatrix_(rows, columns);
+  for (var r = 0; r < rows; r++) {
+    for (var c = 0; c < columns; c++) out[r][c] = styleWrap_(raw[r][c]);
+  }
+  return out;
+}
+
+/**
+ * fontLine у ячейки один, а в протоколе это два поля: fontUnderlines и
+ * fontStrikethroughs. 'underline+line-through' даёт true в обеих матрицах,
+ * 'none' — false в обеих, пустое значение — null в обеих.
+ */
+function styleLineMatrices_(range, rows, columns) {
+  var raw = styleRawMatrix_(range, 'getFontLines', rows, columns);
+  var underlines = blankMatrix_(rows, columns);
+  var strikethroughs = blankMatrix_(rows, columns);
+  for (var r = 0; r < rows; r++) {
+    for (var c = 0; c < columns; c++) {
+      var line = styleText_(raw[r][c]);
+      if (line === null) continue;
+      var lower = line.toLowerCase();
+      underlines[r][c] = lower.indexOf('underline') >= 0;
+      strikethroughs[r][c] = lower.indexOf('line-through') >= 0;
+    }
+  }
+  return { underlines: underlines, strikethroughs: strikethroughs };
+}
+
+/** Матрица rows×columns, заполненная null. */
+function blankMatrix_(rows, columns) {
+  var out = [];
+  for (var r = 0; r < rows; r++) {
+    var row = [];
+    for (var c = 0; c < columns; c++) row.push(null);
+    out.push(row);
+  }
+  return out;
+}
+
+/** Есть ли в матрице хоть одно непустое значение. */
+function matrixHasValue_(matrix) {
+  for (var r = 0; r < matrix.length; r++) {
+    for (var c = 0; c < matrix[r].length; c++) {
+      var value = matrix[r][c];
+      if (value !== null && value !== undefined && value !== '') return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Слияния листа, пересекающиеся с диапазоном, в абсолютных 1-based координатах
+ * листа. Основной путь — все слияния листа, потому что Range.getMergedRanges()
+ * отдаёт только слияния, целиком лежащие в диапазоне или содержащие его, и
+ * частичное пересечение по краю иначе потерялось бы.
+ */
+function mergesIntersecting_(range) {
+  var sheet = range.getSheet();
+  var found = null;
+  try {
+    found = sheet.getRange(1, 1, sheet.getMaxRows(), sheet.getMaxColumns()).getMergedRanges();
+  } catch (err) {
+    found = null;
+  }
+  if (!found) {
+    try {
+      found = range.getMergedRanges();
+    } catch (err2) {
+      found = [];
+    }
+  }
+  var row = range.getRow();
+  var column = range.getColumn();
+  var lastRow = row + range.getNumRows() - 1;
+  var lastColumn = column + range.getNumColumns() - 1;
+  var items = [];
+  for (var i = 0; i < found.length; i++) {
+    var merged = found[i];
+    var mergedRow = merged.getRow();
+    var mergedColumn = merged.getColumn();
+    var mergedRows = merged.getNumRows();
+    var mergedColumns = merged.getNumColumns();
+    if (mergedRow + mergedRows - 1 < row || mergedRow > lastRow) continue;
+    if (mergedColumn + mergedColumns - 1 < column || mergedColumn > lastColumn) continue;
+    items.push({
+      row: mergedRow,
+      column: mergedColumn,
+      numRows: mergedRows,
+      numColumns: mergedColumns,
+    });
+  }
+  items.sort(function (a, b) {
+    return a.row - b.row || a.column - b.column;
+  });
+  return items;
+}
+
+/** Текущее оформление листа: цвет ярлычка, заморозки, скрытая сетка. */
+function sheetLook_(sheet) {
+  var tabColor = null;
+  try {
+    tabColor = styleText_(sheet.getTabColor());
+  } catch (err) {
+    tabColor = null;
+  }
+  var freezeRows = 0;
+  try {
+    freezeRows = Number(sheet.getFrozenRows()) || 0;
+  } catch (err2) {
+    freezeRows = 0;
+  }
+  var freezeColumns = 0;
+  try {
+    freezeColumns = Number(sheet.getFrozenColumns()) || 0;
+  } catch (err3) {
+    freezeColumns = 0;
+  }
+  var gridlinesHidden = false;
+  try {
+    if (typeof sheet.hasHiddenGridlines === 'function') {
+      gridlinesHidden = sheet.hasHiddenGridlines() === true;
+    }
+  } catch (err4) {
+    gridlinesHidden = false;
+  }
+  return {
+    tabColor: tabColor,
+    freezeRows: freezeRows,
+    freezeColumns: freezeColumns,
+    gridlinesHidden: gridlinesHidden,
+  };
+}
+
+// ── styleApply: выставить оформление ────────────────────────────────────────
+
+/**
+ * styleApply {spreadsheetId, range, style} → {updatedRange, applied}.
+ *
+ * Все поля style необязательны и применяются ко всему диапазону. Неизвестный
+ * ключ — BAD_REQUEST с его именем: опечатка в поле должна быть видна сразу, а
+ * не молча игнорироваться. `applied` перечисляет реально применённые поля в
+ * каноническом порядке STYLE_FIELDS.
+ */
+function styleApply(p) {
+  return withLock(function () {
+    var ss = openSpreadsheet(p.spreadsheetId);
+    var range = sheetRange(ss, requiredString(p.range, 'range'));
+    var style = p.style;
+    if (!style || typeof style !== 'object' || Array.isArray(style)) {
+      fail('BAD_REQUEST', 'style обязателен: объект с полями оформления');
+    }
+
+    var keys = Object.keys(style);
+    for (var i = 0; i < keys.length; i++) {
+      if (STYLE_FIELDS.indexOf(keys[i]) === -1) {
+        fail(
+          'BAD_REQUEST',
+          'неизвестное поле стиля: ' + keys[i] + '. Допустимо: ' + STYLE_FIELDS.join(', ')
+        );
+      }
+    }
+
+    var prepared = {};
+    var applied = [];
+    for (var f = 0; f < STYLE_FIELDS.length; f++) {
+      var field = STYLE_FIELDS[f];
+      if (!hasOwn_(style, field)) continue;
+      prepared[field] = prepareStyleValue_(field, style[field]);
+      applied.push(field);
+    }
+    if (!applied.length) fail('BAD_REQUEST', 'style не содержит ни одного поля оформления');
+
+    // underline и strikethrough в Apps Script — одно свойство fontLine, поэтому
+    // они ставятся одной операцией после остальных полей (см. applyFontLines_).
+    for (var a = 0; a < applied.length; a++) {
+      var name = applied[a];
+      if (name === 'underline' || name === 'strikethrough') continue;
+      applyStyleField_(range, name, prepared[name]);
+    }
+    if (hasOwn_(prepared, 'underline') || hasOwn_(prepared, 'strikethrough')) {
+      var current = fontLineBits_(range);
+      applyFontLines_(
+        range,
+        hasOwn_(prepared, 'underline') ? prepared.underline : current.underline,
+        hasOwn_(prepared, 'strikethrough') ? prepared.strikethrough : current.strikethrough
+      );
+    }
+
+    return { updatedRange: range.getA1Notation(), applied: applied };
+  });
+}
+
+/**
+ * Проверка и нормализация одного поля style. Неверное значение — BAD_REQUEST с
+ * русским текстом: клиент показывает его модели как есть.
+ */
+function prepareStyleValue_(field, value) {
+  if (value === null) {
+    if (STYLE_NULLABLE[field] === true) return null;
+    fail('BAD_REQUEST', 'поле ' + field + ' не может быть null (null допустим для background, fontColor, note)');
+  }
+  if (field === 'background' || field === 'fontColor') return styleColor_(value, field);
+  if (field === 'note') {
+    // Заметка — строка (число и булево приведём к строке), но не объект:
+    // вложенный объект в note — это ошибка клиента, а не повод писать «[object Object]».
+    if (value !== null && typeof value === 'object') {
+      fail('BAD_REQUEST', 'поле note должно быть строкой или null');
+    }
+    return String(value);
+  }
+  if (field === 'fontFamily') {
+    var family = styleText_(value);
+    if (family === null) fail('BAD_REQUEST', 'поле fontFamily должно быть непустой строкой');
+    return family;
+  }
+  if (field === 'fontSize') {
+    var size = Number(value);
+    if (typeof value === 'boolean' || isNaN(size) || !isFinite(size) || size <= 0) {
+      fail('BAD_REQUEST', 'поле fontSize должно быть положительным числом');
+    }
+    return size;
+  }
+  if (field === 'bold' || field === 'italic' || field === 'underline' || field === 'strikethrough') {
+    if (typeof value !== 'boolean') fail('BAD_REQUEST', 'поле ' + field + ' должно быть true или false');
+    return value;
+  }
+  if (field === 'horizontalAlignment') {
+    var horizontal = styleText_(value);
+    horizontal = horizontal === null ? '' : horizontal.toLowerCase();
+    if (HORIZONTAL_ALIGNMENTS[horizontal] !== true) {
+      fail('BAD_REQUEST', 'поле horizontalAlignment: left, center или right');
+    }
+    return horizontal;
+  }
+  if (field === 'verticalAlignment') {
+    var vertical = styleText_(value);
+    vertical = vertical === null ? '' : vertical.toLowerCase();
+    if (VERTICAL_ALIGNMENTS[vertical] !== true) {
+      fail('BAD_REQUEST', 'поле verticalAlignment: top, middle или bottom');
+    }
+    return vertical;
+  }
+  if (field === 'wrap') {
+    var wrap = styleText_(value);
+    wrap = wrap === null ? '' : wrap.toLowerCase();
+    if (WRAPS[wrap] !== true) fail('BAD_REQUEST', 'поле wrap: wrap, clip или overflow');
+    return wrap;
+  }
+  if (field === 'numberFormat') {
+    var format = styleText_(value);
+    if (format === null) fail('BAD_REQUEST', 'поле numberFormat должно быть непустой строкой или псевдонимом');
+    return NUMBER_FORMAT_ALIASES[format.toLowerCase()] || format;
+  }
+  fail('BAD_REQUEST', 'неизвестное поле стиля: ' + field);
+}
+
+/** Цвет: #rrggbb (допускается без «#», а также #rgb). null — очистить. */
+function styleColor_(value, field) {
+  var text = styleText_(value);
+  if (text === null) fail('BAD_REQUEST', 'поле ' + field + ' должно быть цветом #rrggbb');
+  var color = text.charAt(0) === '#' ? text : '#' + text;
+  if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(color)) {
+    fail('BAD_REQUEST', 'поле ' + field + ' должно быть цветом вида #rrggbb, получено: ' + text);
+  }
+  return color;
+}
+
+/** Одно поле оформления в готовом диапазоне (кроме underline/strikethrough). */
+function applyStyleField_(range, field, value) {
+  if (field === 'background') return range.setBackground(value);
+  if (field === 'fontColor') return range.setFontColor(value);
+  if (field === 'fontFamily') return range.setFontFamily(value);
+  if (field === 'fontSize') return range.setFontSize(value);
+  if (field === 'bold') return range.setFontWeight(value ? 'bold' : 'normal');
+  if (field === 'italic') return range.setFontStyle(value ? 'italic' : 'normal');
+  if (field === 'horizontalAlignment') return range.setHorizontalAlignment(value);
+  if (field === 'verticalAlignment') return range.setVerticalAlignment(value);
+  if (field === 'wrap') return setRangeWrap_(range, value);
+  if (field === 'numberFormat') return range.setNumberFormat(value);
+  if (field === 'note') return range.setNote(value);
+  fail('BAD_REQUEST', 'неизвестное поле стиля: ' + field);
+}
+
+/**
+ * Перенос текста: setWrapStrategy(WrapStrategy) — точный путь, setWrap(boolean)
+ * — откат для старых сборок, где enum WrapStrategy недоступен.
+ */
+function setRangeWrap_(range, wrap) {
+  var strategy = null;
+  try {
+    var list = SpreadsheetApp.WrapStrategy;
+    if (list) strategy = wrap === 'clip' ? list.CLIP : wrap === 'overflow' ? list.OVERFLOW : list.WRAP;
+  } catch (err) {
+    strategy = null;
+  }
+  if (strategy !== null && typeof range.setWrapStrategy === 'function') {
+    return range.setWrapStrategy(strategy);
+  }
+  return range.setWrap(wrap === 'wrap');
+}
+
+/**
+ * underline+strikethrough одной операцией. Если пришло только одно из полей,
+ * второе берётся из текущего вида первой ячейки диапазона, чтобы не сбросить
+ * его случайно (fontLine — одно свойство на ячейку).
+ */
+function applyFontLines_(range, underline, strikethrough) {
+  if (underline && strikethrough) {
+    try {
+      return range.setFontLine('underline+line-through');
+    } catch (err) {
+      return range.setFontLine('underline');
+    }
+  }
+  if (underline) return range.setFontLine('underline');
+  if (strikethrough) return range.setFontLine('line-through');
+  return range.setFontLine('none');
+}
+
+/** Биты fontLine первой ячейки диапазона. */
+function fontLineBits_(range) {
+  var raw = styleRawMatrix_(range, 'getFontLines', 1, 1);
+  var line = styleText_(raw[0][0]);
+  var lower = line === null ? '' : line.toLowerCase();
+  return {
+    underline: lower.indexOf('underline') >= 0,
+    strikethrough: lower.indexOf('line-through') >= 0,
+  };
+}
+
+// ── merge: объединение и разъединение ячеек ─────────────────────────────────
+
+/**
+ * merge {spreadsheetId, range, mode} → {range, mode, changed}.
+ * mode: all | across | vertically | none. changed честно сравнивает слияния
+ * до и после: повторное объединение уже объединённого даёт changed: false.
+ */
+function mergeCells(p) {
+  return withLock(function () {
+    var ss = openSpreadsheet(p.spreadsheetId);
+    var range = sheetRange(ss, requiredString(p.range, 'range'));
+    var mode = styleText_(p.mode);
+    mode = mode === null ? '' : mode.trim().toLowerCase();
+    if (!mode) fail('BAD_REQUEST', 'mode обязателен: all, across, vertically или none');
+    if (MERGE_MODES[mode] !== true) {
+      fail('BAD_REQUEST', 'неизвестный mode: ' + mode + ' (all, across, vertically, none)');
+    }
+
+    var before = JSON.stringify(mergesIntersecting_(range));
+    var rows = range.getNumRows();
+    var columns = range.getNumColumns();
+    if (mode === 'all') {
+      if (rows * columns > 1) range.merge();
+    } else if (mode === 'across') {
+      if (columns > 1) range.mergeAcross();
+    } else if (mode === 'vertically') {
+      if (rows > 1) range.mergeVertically();
+    } else {
+      range.breakApart();
+    }
+    var after = JSON.stringify(mergesIntersecting_(range));
+    return { range: range.getA1Notation(), mode: mode, changed: before !== after };
+  });
+}
+
+// ── dimensions: ширины столбцов и высоты строк ──────────────────────────────
+
+/**
+ * dimensions {spreadsheetId, sheetName?, columns?, rows?} → применённые размеры.
+ * index 1-based; width/height в пикселях, fit:true подгоняет под содержимое;
+ * максимум 200 записей в списке; index вне листа — BAD_REQUEST.
+ */
+function dimensions(p) {
+  return withLock(function () {
+    var ss = openSpreadsheet(p.spreadsheetId);
+    var sheet = p.sheetName ? resolveSheet(ss, p.sheetName) : ss.getSheets()[0];
+    var maxColumns = sheet.getMaxColumns();
+    var maxRows = sheet.getMaxRows();
+    var columnPlan = dimensionPlan_(p.columns, 'columns', maxColumns);
+    var rowPlan = dimensionPlan_(p.rows, 'rows', maxRows);
+    if (!columnPlan.length && !rowPlan.length) {
+      fail('BAD_REQUEST', 'columns или rows обязателен: непустой массив записей {index, width|height} или {index, fit:true}');
+    }
+
+    // Сначала проверяем весь план целиком (см. dimensionPlan_), и только потом
+    // меняем лист: иначе ошибка в 199-й записи оставила бы лист полуизменённым.
+    var columns = [];
+    var rows = [];
+    var i;
+    for (i = 0; i < columnPlan.length; i++) {
+      var column = columnPlan[i];
+      if (column.fit) sheet.autoResizeColumn(column.index);
+      else sheet.setColumnWidth(column.index, column.size);
+      columns.push({ index: column.index, width: sheet.getColumnWidth(column.index) });
+    }
+    for (i = 0; i < rowPlan.length; i++) {
+      var row = rowPlan[i];
+      if (row.fit) sheet.autoResizeRows(row.index, 1);
+      else sheet.setRowHeight(row.index, row.size);
+      rows.push({ index: row.index, height: sheet.getRowHeight(row.index) });
+    }
+    return { sheet: sheet.getName(), columns: columns, rows: rows };
+  });
+}
+
+/** Проверенный план dimensions: [{index, fit, size}]. Ошибки — BAD_REQUEST. */
+function dimensionPlan_(list, name, max) {
+  if (list === undefined || list === null || list === '') return [];
+  if (!Array.isArray(list)) fail('BAD_REQUEST', name + ' должен быть массивом записей {index, …}');
+  if (list.length > DIMENSION_MAX_ENTRIES) {
+    fail(
+      'BAD_REQUEST',
+      'слишком много записей в ' + name + ': ' + list.length + ', максимум ' + DIMENSION_MAX_ENTRIES
+    );
+  }
+  var isColumn = name === 'columns';
+  var unit = isColumn ? 'width' : 'height';
+  var plan = [];
+  for (var i = 0; i < list.length; i++) {
+    var entry = list[i];
+    var where = name + '[' + i + ']';
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      fail('BAD_REQUEST', where + ' должен быть объектом {index, ' + unit + '} или {index, fit:true}');
+    }
+    var rawIndex = entry.index;
+    var index = Math.floor(Number(rawIndex));
+    if (rawIndex === undefined || rawIndex === null || rawIndex === '' || isNaN(index) || !isFinite(index)) {
+      fail('BAD_REQUEST', where + '.index обязателен: номер ' + (isColumn ? 'столбца' : 'строки') + ' с 1');
+    }
+    if (index < 1 || index > max) {
+      fail('BAD_REQUEST', where + '.index вне листа: ' + index + ', допустимо 1..' + max);
+    }
+    if (entry.fit === true) {
+      plan.push({ index: index, fit: true, size: null });
+      continue;
+    }
+    var rawSize = entry[unit];
+    var size = Math.round(Number(rawSize));
+    if (rawSize === undefined || rawSize === null || rawSize === '' || isNaN(size) || !isFinite(size) || size <= 0) {
+      fail('BAD_REQUEST', where + ' требует ' + unit + ' в пикселях или fit:true');
+    }
+    plan.push({ index: index, fit: false, size: size });
+  }
+  return plan;
+}
+
+// ── copyStyle: оформление по образцу ────────────────────────────────────────
+
+/**
+ * copyStyle {spreadsheetId, sourceRange, targetRange, sourceSpreadsheetId?}
+ * → {mode, sourceRange, targetRange, cells}.
+ *
+ * Одна таблица (sourceSpreadsheetId нет или совпадает) — Google copyTo с
+ * PASTE_FORMAT: переносится всё, включая границы, слияния, условное
+ * форматирование и проверку данных; размеры диапазонов обязаны совпадать.
+ * Разные таблицы — readAndApply: читаем оформление источника по правилам
+ * styleRead и накладываем блоками (заметки, условное форматирование и проверку
+ * данных между файлами не переносим — в Apps Script их не прочитать как
+ * оформление).
+ */
+function copyStyle(p) {
+  return withLock(function () {
+    var spreadsheetId = requiredString(p.spreadsheetId, 'spreadsheetId');
+    var targetSs = openSpreadsheet(spreadsheetId);
+    var targetRange = sheetRange(targetSs, requiredString(p.targetRange, 'targetRange'));
+    var sourceA1 = requiredString(p.sourceRange, 'sourceRange');
+    var sourceId = styleText_(p.sourceSpreadsheetId);
+    var sameSpreadsheet = sourceId === null || sourceId === spreadsheetId || sourceId === targetSs.getId();
+    var sourceSs = sameSpreadsheet ? targetSs : openSpreadsheet(sourceId);
+    var sourceRange = sheetRange(sourceSs, sourceA1);
+    if (sameSpreadsheet) return copyStyleSameSpreadsheet_(sourceRange, targetRange);
+    return copyStyleAcrossSpreadsheets_(sourceRange, targetRange);
+  });
+}
+
+/** Режим copyTo: одна таблица, диапазоны одного размера. */
+function copyStyleSameSpreadsheet_(sourceRange, targetRange) {
+  var sourceRows = sourceRange.getNumRows();
+  var sourceColumns = sourceRange.getNumColumns();
+  var targetRows = targetRange.getNumRows();
+  var targetColumns = targetRange.getNumColumns();
+  if (sourceRows !== targetRows || sourceColumns !== targetColumns) {
+    fail(
+      'BAD_REQUEST',
+      'copyTo требует одинаковых размеров: ' + sourceRange.getA1Notation() + ' — ' +
+        sourceRows + '×' + sourceColumns + ', ' + targetRange.getA1Notation() + ' — ' +
+        targetRows + '×' + targetColumns + '. Возьмите диапазоны одного размера.'
+    );
+  }
+  sourceRange.copyTo(targetRange, SpreadsheetApp.CopyPasteType.PASTE_FORMAT, false);
+  return {
+    mode: 'copyTo',
+    sourceRange: sourceRange.getA1Notation(),
+    targetRange: targetRange.getA1Notation(),
+    cells: sourceRows * sourceColumns,
+  };
+}
+
+/**
+ * Режим readAndApply: источник в другой таблице. Читаем матрицы оформления,
+ * склеиваем их в прямоугольные блоки одинакового стиля и применяем по одному
+ * вызову сеттера на блок. Слияния переносим со смещением, ширины столбцов —
+ * для столбцов, которые покрывают оба диапазона.
+ */
+function copyStyleAcrossSpreadsheets_(sourceRange, targetRange) {
+  var sourceSheet = sourceRange.getSheet();
+  var targetSheet = targetRange.getSheet();
+  var sourceRows = sourceRange.getNumRows();
+  var sourceColumns = sourceRange.getNumColumns();
+  var targetRows = targetRange.getNumRows();
+  var targetColumns = targetRange.getNumColumns();
+
+  var style = styleBlock_(sourceRange);
+  var merges = mergesIntersecting_(sourceRange);
+  var blocks = styleBlocks_(style, sourceRows, sourceColumns, targetRows, targetColumns);
+  if (blocks.length > COPY_STYLE_MAX_BLOCKS) {
+    fail(
+      'LIMIT',
+      'оформление источника слишком пёстрое: ' + blocks.length + ' блоков, максимум ' +
+        COPY_STYLE_MAX_BLOCKS + '. Упростите оформление источника или скопируйте его действием copyTo внутри одной таблицы.'
+    );
+  }
+
+  // Слияния приёмника могут конфликтовать с переносимыми — освобождаем диапазон.
+  if (merges.length) {
+    try {
+      targetRange.breakApart();
+    } catch (breakError) {
+      // Разъединять нечего или нельзя — перенос слияний ниже сообщит сам.
+    }
+  }
+
+  for (var i = 0; i < blocks.length; i++) applyStyleBlock_(targetSheet, targetRange, blocks[i]);
+
+  // Ширины столбцов: только те столбцы, которые покрывают оба диапазона.
+  var widthColumns = Math.min(sourceColumns, targetColumns);
+  for (var c = 0; c < widthColumns; c++) {
+    var width = sourceSheet.getColumnWidth(sourceRange.getColumn() + c);
+    targetSheet.setColumnWidth(targetRange.getColumn() + c, width);
+  }
+
+  for (var m = 0; m < merges.length; m++) {
+    mergeTranslated_(targetSheet, sourceRange, targetRange, merges[m]);
+  }
+
+  return {
+    mode: 'readAndApply',
+    sourceRange: sourceRange.getA1Notation(),
+    targetRange: targetRange.getA1Notation(),
+    cells: targetRows * targetColumns,
+  };
+}
+
+/** Применяет один прямоугольный блок стиля к приёмнику (по вызову на поле). */
+function applyStyleBlock_(sheet, targetRange, block) {
+  var range = sheet.getRange(
+    targetRange.getRow() + block.row,
+    targetRange.getColumn() + block.column,
+    block.numRows,
+    block.numColumns
+  );
+  var applied = 0;
+  for (var i = 0; i < STYLE_FIELDS.length; i++) {
+    var field = STYLE_FIELDS[i];
+    // note между файлами не переносим, а underline/strikethrough ставятся парой.
+    if (field === 'note' || field === 'underline' || field === 'strikethrough') continue;
+    if (!hasOwn_(block.style, field)) continue;
+    var value = block.style[field];
+    if (value === null) continue;
+    applyStyleField_(range, field, value);
+    applied += 1;
+  }
+  var underline = hasOwn_(block.style, 'underline') ? block.style.underline : null;
+  var strikethrough = hasOwn_(block.style, 'strikethrough') ? block.style.strikethrough : null;
+  if (underline !== null || strikethrough !== null) {
+    applyFontLines_(range, underline === true, strikethrough === true);
+    applied += 1;
+  }
+  return applied;
+}
+
+/**
+ * Прямоугольные блоки одинакового стиля для приёмника.
+ *
+ * Сигнатура ячейки источника считается по всем полям; при разных размерах
+ * диапазонов источник повторяется по периодам (строки — по строкам, столбцы —
+ * по столбцам). Соседние строки с одинаковой сигнатурой и одинаковой шириной
+ * склеиваются в один блок — поэтому однородные 200×50 дают один блок и 12
+ * вызовов сеттеров вместо 10 000 (лимит Apps Script — 6 минут).
+ */
+function styleBlocks_(style, sourceRows, sourceColumns, targetRows, targetColumns) {
+  var names = styleCopyFields_();
+  var sourceIds = [];
+  var fieldsBySignature = [];
+  var indexByKey = {};
+  var r;
+  var c;
+  var i;
+  for (r = 0; r < sourceRows; r++) {
+    var ids = [];
+    for (c = 0; c < sourceColumns; c++) {
+      var fields = {};
+      var parts = [];
+      for (i = 0; i < names.length; i++) {
+        var field = names[i];
+        var matrix = style[STYLE_MATRICES[field]];
+        var value = matrix ? copyStyleValue_(field, matrix[r][c]) : null;
+        fields[field] = value;
+        parts.push(signaturePart_(value));
+      }
+      var key = parts.join('\u0001');
+      var id = indexByKey[key];
+      if (id === undefined) {
+        id = fieldsBySignature.length;
+        indexByKey[key] = id;
+        fieldsBySignature.push(fields);
+      }
+      ids.push(id);
+    }
+    sourceIds[r] = ids;
+  }
+
+  var blocks = [];
+  var open = {};
+  for (var targetRow = 0; targetRow < targetRows; targetRow++) {
+    var sourceRow = sourceIds[targetRow % sourceRows];
+    var next = {};
+    var runStart = 0;
+    for (var targetColumn = 1; targetColumn <= targetColumns; targetColumn++) {
+      var continues =
+        targetColumn < targetColumns &&
+        sourceRow[targetColumn % sourceColumns] === sourceRow[runStart % sourceColumns];
+      if (continues) continue;
+      var signatureId = sourceRow[runStart % sourceColumns];
+      var numColumns = targetColumn - runStart;
+      var blockKey = signatureId + ':' + runStart;
+      var existing = open[blockKey];
+      if (
+        existing !== undefined &&
+        blocks[existing].column === runStart &&
+        blocks[existing].numColumns === numColumns
+      ) {
+        blocks[existing].numRows += 1;
+        next[blockKey] = existing;
+      } else {
+        blocks.push({
+          row: targetRow,
+          column: runStart,
+          numRows: 1,
+          numColumns: numColumns,
+          style: fieldsBySignature[signatureId],
+        });
+        next[blockKey] = blocks.length - 1;
+      }
+      runStart = targetColumn;
+    }
+    open = next;
+  }
+  return blocks;
+}
+
+/** Поля style, которые переносятся между файлами (без note). */
+function styleCopyFields_() {
+  var names = [];
+  for (var i = 0; i < STYLE_FIELDS.length; i++) {
+    if (STYLE_FIELDS[i] !== 'note') names.push(STYLE_FIELDS[i]);
+  }
+  return names;
+}
+
+/**
+ * Значение оформления источника, пригодное для применения на приёмнике.
+ * null — «не переносить»: например, выравнивание 'general' выставить нельзя.
+ */
+function copyStyleValue_(field, value) {
+  if (value === null || value === undefined) return null;
+  if (field === 'horizontalAlignment') return HORIZONTAL_ALIGNMENTS[value] === true ? value : null;
+  if (field === 'verticalAlignment') return VERTICAL_ALIGNMENTS[value] === true ? value : null;
+  if (field === 'wrap') return WRAPS[value] === true ? value : null;
+  if (field === 'fontFamily') return styleText_(value);
+  if (field === 'fontSize') {
+    var size = Number(value);
+    return isNaN(size) || !isFinite(size) || size <= 0 ? null : size;
+  }
+  if (field === 'numberFormat') return styleText_(value);
+  if (field === 'background' || field === 'fontColor') return styleText_(value);
+  return value; // bold/italic/underline/strikethrough — уже boolean или null
+}
+
+/** Часть сигнатуры стиля: тип важен, чтобы false, 0, '' и null не слиплись. */
+function signaturePart_(value) {
+  if (value === null || value === undefined) return 'n';
+  if (typeof value === 'boolean') return value ? 'b1' : 'b0';
+  if (typeof value === 'number') return 'd' + value;
+  return 's' + String(value);
+}
+
+/** Переносит одно слияние источника в координаты приёмника (со смещением). */
+function mergeTranslated_(targetSheet, sourceRange, targetRange, merged) {
+  var offsetRow = merged.row - sourceRange.getRow();
+  var offsetColumn = merged.column - sourceRange.getColumn();
+  if (offsetRow < 0 || offsetColumn < 0) return false;
+  if (offsetRow >= targetRange.getNumRows() || offsetColumn >= targetRange.getNumColumns()) return false;
+  var numRows = Math.min(merged.numRows, targetRange.getNumRows() - offsetRow);
+  var numColumns = Math.min(merged.numColumns, targetRange.getNumColumns() - offsetColumn);
+  if (numRows * numColumns <= 1) return false;
+  targetSheet
+    .getRange(
+      targetRange.getRow() + offsetRow,
+      targetRange.getColumn() + offsetColumn,
+      numRows,
+      numColumns
+    )
+    .merge();
+  return true;
+}
+
+// ── sheetFormat: оформление листа целиком ───────────────────────────────────
+
+/**
+ * sheetFormat {spreadsheetId, sheetName?, tabColor?, freezeRows?,
+ * freezeColumns?, gridlinesHidden?} → текущие значения (эхо).
+ *
+ * Опущенные поля не меняются и возвращаются как есть; tabColor: null снимает
+ * цвет ярлычка; freezeRows/freezeColumns: 0 размораживает.
+ */
+function sheetFormat(p) {
+  return withLock(function () {
+    var ss = openSpreadsheet(p.spreadsheetId);
+    var sheet = p.sheetName ? resolveSheet(ss, p.sheetName) : ss.getSheets()[0];
+
+    if (hasOwn_(p, 'tabColor') && p.tabColor !== undefined) {
+      var tabColor = p.tabColor === null ? null : styleColor_(p.tabColor, 'tabColor');
+      sheet.setTabColor(tabColor);
+    }
+    if (hasValue_(p.freezeRows)) {
+      sheet.setFrozenRows(sheetFreeze_(p.freezeRows, 'freezeRows', sheet.getMaxRows(), 'строк'));
+    }
+    if (hasValue_(p.freezeColumns)) {
+      sheet.setFrozenColumns(sheetFreeze_(p.freezeColumns, 'freezeColumns', sheet.getMaxColumns(), 'столбцов'));
+    }
+    if (hasOwn_(p, 'gridlinesHidden') && p.gridlinesHidden !== undefined) {
+      setSheetGridlines_(sheet, sheetBool_(p.gridlinesHidden, 'gridlinesHidden'));
+    }
+
+    var look = sheetLook_(sheet);
+    return {
+      sheet: sheet.getName(),
+      tabColor: look.tabColor,
+      freezeRows: look.freezeRows,
+      freezeColumns: look.freezeColumns,
+      gridlinesHidden: look.gridlinesHidden,
+    };
+  });
+}
+
+/** Заморозка: целое от 0, не больше размера листа. */
+function sheetFreeze_(value, field, max, unit) {
+  var number = Math.floor(Number(value));
+  if (typeof value === 'boolean' || isNaN(number) || !isFinite(number) || number < 0) {
+    fail('BAD_REQUEST', 'поле ' + field + ' должно быть целым числом от 0');
+  }
+  if (number > max) {
+    fail('BAD_REQUEST', 'поле ' + field + ' больше листа: ' + number + ', максимум ' + max + ' ' + unit);
+  }
+  return number;
+}
+
+/** Булев параметр sheetFormat. */
+function sheetBool_(value, field) {
+  if (typeof value === 'boolean') return value;
+  fail('BAD_REQUEST', 'поле ' + field + ' должно быть true или false');
+}
+
+/**
+ * Скрыть/показать сетку листа.
+ *
+ * В части сборок Apps Script есть `setHiddenGridlines(hidden)`, но в стабильной
+ * ветке методов два отдельных: `hideGridlines()` и `showGridlines()`, и они НЕ
+ * принимают аргумент — `showGridlines(false)` ничего не скрывает. Поэтому ветка
+ * выбирается по значению, а не передачей флага в showGridlines.
+ */
+function setSheetGridlines_(sheet, hidden) {
+  if (typeof sheet.setHiddenGridlines === 'function') return sheet.setHiddenGridlines(hidden);
+  if (hidden) {
+    if (typeof sheet.hideGridlines === 'function') return sheet.hideGridlines();
+    return;
+  }
+  if (typeof sheet.showGridlines === 'function') return sheet.showGridlines();
+}
+
+// ── Управление листами и переименование (v3) ────────────────────────────────
+
+/**
+ * Лист по `sheetId` или `sheetName`; при обоих выигрывает `sheetId`.
+ *
+ * Отсутствие идентификатора — BAD_REQUEST, а не «первый лист»: действия этого
+ * раздела меняют имя или удаляют, и угадывать цель нельзя.
+ */
+function sheetRef_(ss, p) {
+  if (hasValue_(p.sheetId)) {
+    var wanted = Math.floor(Number(p.sheetId));
+    if (isNaN(wanted) || !isFinite(wanted)) fail('BAD_REQUEST', 'sheetId должен быть числом');
+    var sheets = ss.getSheets();
+    for (var i = 0; i < sheets.length; i++) {
+      if (sheets[i].getSheetId() === wanted) return sheets[i];
+    }
+    fail('NOT_FOUND', 'лист с sheetId ' + wanted + ' не найден');
+  }
+  var name = styleText_(p.sheetName);
+  if (name === null) fail('BAD_REQUEST', 'нужен sheetName или sheetId');
+  var sheet = ss.getSheetByName(name);
+  if (!sheet) fail('NOT_FOUND', 'лист не найден: ' + name);
+  return sheet;
+}
+
+/** renameSheet {spreadsheetId, sheetName?|sheetId?, newName} → {sheetId, title, renamedFrom}. */
+function renameSheet(p) {
+  return withLock(function () {
+    var ss = openSpreadsheet(p.spreadsheetId);
+    var sheet = sheetRef_(ss, p);
+    var previous = sheet.getName();
+    var name = styleText_(p.newName);
+    if (name === null) fail('BAD_REQUEST', 'newName обязателен');
+    if (name === previous) {
+      return { sheetId: sheet.getSheetId(), title: previous, renamedFrom: previous };
+    }
+    var clash = ss.getSheetByName(name);
+    if (clash && clash.getSheetId() !== sheet.getSheetId()) {
+      fail('BAD_REQUEST', 'лист с именем «' + name + '» уже есть — выберите другое имя');
+    }
+    try {
+      sheet.setName(name);
+    } catch (err) {
+      fail('BAD_REQUEST', 'не удалось переименовать лист: ' + String((err && err.message) || err));
+    }
+    return { sheetId: sheet.getSheetId(), title: sheet.getName(), renamedFrom: previous };
+  });
+}
+
+/** deleteSheet {spreadsheetId, sheetName?|sheetId?, confirm:true} → {sheetId, title, deleted}. */
+function deleteSheet(p) {
+  return withLock(function () {
+    var ss = openSpreadsheet(p.spreadsheetId);
+    var sheet = sheetRef_(ss, p);
+    var title = sheet.getName();
+    var sheetId = sheet.getSheetId();
+    if (ss.getSheets().length <= 1) {
+      fail('BAD_REQUEST', 'нельзя удалить единственный лист таблицы');
+    }
+    if (p.confirm !== true) {
+      fail(
+        'BAD_REQUEST',
+        'удаление листа необратимо: подтвердите параметром confirm: true (лист «' + title + '»)'
+      );
+    }
+    try {
+      ss.deleteSheet(sheet);
+    } catch (err) {
+      fail('BAD_REQUEST', 'не удалось удалить лист «' + title + '»: ' + String((err && err.message) || err));
+    }
+    return { sheetId: sheetId, title: title, deleted: true };
+  });
+}
+
+/** duplicateSheet {spreadsheetId, sheetName?|sheetId?, newName?, insertIndex?}. */
+function duplicateSheet(p) {
+  return withLock(function () {
+    var ss = openSpreadsheet(p.spreadsheetId);
+    var source = sheetRef_(ss, p);
+    var copy;
+    try {
+      copy = source.copyTo(ss);
+    } catch (err) {
+      fail('BAD_REQUEST', 'не удалось скопировать лист: ' + String((err && err.message) || err));
+    }
+    var name = styleText_(p.newName);
+    if (name !== null && name !== source.getName()) {
+      var clash = ss.getSheetByName(name);
+      if (clash && clash.getSheetId() !== copy.getSheetId()) {
+        // Имя занято — копию убираем, чтобы не оставлять мусор в таблице.
+        try {
+          ss.deleteSheet(copy);
+        } catch (cleanupError) {
+          // Если убрать не удалось, таблица всё равно останется валидной.
+        }
+        fail('BAD_REQUEST', 'лист с именем «' + name + '» уже есть — выберите другое имя');
+      }
+      try {
+        copy.setName(name);
+      } catch (err) {
+        fail('BAD_REQUEST', 'не удалось назвать копию: ' + String((err && err.message) || err));
+      }
+    }
+    if (hasValue_(p.insertIndex)) {
+      var position = Math.floor(Number(p.insertIndex));
+      var total = ss.getSheets().length;
+      if (isNaN(position) || !isFinite(position) || position < 1 || position > total) {
+        fail('BAD_REQUEST', 'insertIndex должен быть от 1 до ' + total);
+      }
+      ss.setActiveSheet(copy);
+      ss.moveActiveSheet(position);
+    }
+    return { sheetId: copy.getSheetId(), title: copy.getName(), copiedFrom: source.getName() };
+  });
+}
+
+/** rename {fileId, name} → {id, name, previousName, kind}; работает и для папок. */
+function renameItem(p) {
+  return withLock(function () {
+    var id = requiredString(p.fileId, 'fileId');
+    var name = styleText_(p.name);
+    if (name === null) fail('BAD_REQUEST', 'name обязателен');
+    var file;
+    try {
+      file = DriveApp.getFileById(id);
+    } catch (err) {
+      fail('NOT_FOUND', 'файл не найден: ' + id);
+    }
+    var previous = file.getName();
+    var kind = 'file';
+    try {
+      if (file.getMimeType() === MIME_FOLDER) kind = 'folder';
+    } catch (mimeError) {
+      kind = 'file';
+    }
+    if (previous === name) return { id: id, name: name, previousName: previous, kind: kind };
+    try {
+      file.setName(name);
+    } catch (err) {
+      fail('BAD_REQUEST', 'не удалось переименовать: ' + String((err && err.message) || err));
+    }
+    return { id: id, name: file.getName(), previousName: previous, kind: kind };
+  });
+}
+
+// ── Мелкие утилиты раздела ──────────────────────────────────────────────────
+
+function hasOwn_(object, key) {
+  return Object.prototype.hasOwnProperty.call(object, key);
+}
+
+function hasValue_(value) {
+  return value !== undefined && value !== null && value !== '';
+}
+
+/** Строковое свойство ячейки; пустое или null → null (не «»). */
+function styleText_(value) {
+  if (value === undefined || value === null) return null;
+  var text = String(value);
+  return text === '' ? null : text;
+}
+
+/** Числовое свойство ячейки; мусор → null. */
+function styleNumber_(value) {
+  if (value === undefined || value === null || value === '') return null;
+  var number = Number(value);
+  return isNaN(number) || !isFinite(number) ? null : number;
+}
+
+/** Строковое свойство в нижнем регистре (выравнивания). */
+function styleLowerText_(value) {
+  var text = styleText_(value);
+  return text === null ? null : text.toLowerCase();
+}
+
+/** getFontWeights: 'bold'/'normal' → true/false, пусто → null. */
+function styleBold_(value) {
+  var text = styleLowerText_(value);
+  if (text === null) return null;
+  if (text === 'bold') return true;
+  if (text === 'normal') return false;
+  return null;
+}
+
+/** getFontStyles: 'italic'/'normal' → true/false, пусто → null. */
+function styleItalic_(value) {
+  var text = styleLowerText_(value);
+  if (text === null) return null;
+  if (text === 'italic') return true;
+  if (text === 'normal') return false;
+  return null;
+}
+
+/**
+ * Свойство переноса текста → 'wrap' | 'clip' | 'overflow' | null.
+ * Понимает и enum WrapStrategy ('WRAP', 'OVERFLOW', 'CLIP'), и булево.
+ */
+function styleWrap_(value) {
+  if (value === true) return 'wrap';
+  if (value === false) return 'overflow';
+  var text = styleText_(value);
+  if (text === null) return null;
+  var letters = text.toLowerCase().replace(/[^a-z]/g, '');
+  if (letters.indexOf('overflow') >= 0) return 'overflow';
+  if (letters.indexOf('clip') >= 0) return 'clip';
+  if (letters.indexOf('wrap') >= 0) return 'wrap';
+  return null;
 }
 
 // ── Документы ───────────────────────────────────────────────────────────────

@@ -49,15 +49,21 @@ DSH host process
 
 ### `ping`
 
-Connectivity and identity check.
+Connectivity and identity check. Reports `version` (the script's own version) and
+`capabilities`, so a client can tell what the deployed half supports before calling
+an action that may not exist there.
 
 ```jsonc
 {} // params
 // → data
-{ "version": "2.0.0", "account": "me@example.com", "timezone": "Europe/Minsk",
+{ "version": "3.0.0", "account": "me@example.com", "timezone": "Europe/Minsk",
   "time": "2026-01-01T00:00:00.000Z",
-  "capabilities": { "drive": true, "sheets": true, "docs": true } }
+  "capabilities": { "drive": true, "sheets": true, "docs": true, "format": true, "manage": true } }
 ```
+
+ormat means the formatting actions from «Sheets: оформление» are available; manage means tab and file renaming, tab deletion and duplication («Sheets: управление листами», «Drive: переименование»).
+A script older than 3.0.0 reports `format: false` (or omits it); clients must treat
+a missing flag as unsupported and say so instead of firing an unknown action.
 
 ### Drive: browsing
 
@@ -230,6 +236,194 @@ Rows are inserted when the sheet's grid is exhausted.
 // → { "sheetId": 123, "title": "Q1" }
 ```
 
+### Sheets: оформление (v3)
+
+Formatting actions, added in script version 3.0.0. They never touch values or
+formulas — applying formatting to a range leaves its contents intact.
+
+All of them address a sheet through an A1 range, so `'График 2026'!B2:F40` works
+where a tab name contains spaces or Cyrillic. Every colour is a hex string
+`#rrggbb`; `null` clears the property.
+
+#### `styleRead` — what the range looks like now
+
+Read this before replicating a layout, and before applying formatting to a range
+whose current look must be preserved.
+
+```jsonc
+{ "spreadsheetId": "…", "range": "Sheet1!A1:C10", "maxRows": 100, "maxColumns": 20 }
+// → { "range": "A1:C10",
+//     "truncated": false,
+//     "sheet": { "title": "Sheet1", "tabColor": "#ffffff"|null,
+//                "freezeRows": 1, "freezeColumns": 0, "gridlinesHidden": false },
+//     "merges": [ { "row": 1, "column": 1, "numRows": 1, "numColumns": 3 } ],
+//     "style": {
+//       "backgrounds": [["#eeeeee", null, …], …],
+//       "fontColors":  [[…]],
+//       "fontFamilies":[[…]],
+//       "fontSizes":   [[11, 11, …]],
+//       "fontBolds":   [[true, false, …]],
+//       "fontItalics": [[…]],
+//       "fontUnderlines": [[…]],
+//       "fontStrikethroughs": [[…]],
+//       "horizontalAlignments": [["left", "center", …]],
+//       "verticalAlignments":   [["top", "middle", "bottom", …]],
+//       "wraps": [["overflow", "wrap", "clip", …]],
+//       "numberFormats": [["#,##0.00", "dd.mm.yyyy", …]]
+//     } }
+```
+
+Matrices are shaped like `values` from `get`. Caps: `maxRows` 1–1000 (default 100),
+`maxColumns` 1–50 (default 20); exceeding them sets `truncated: true` rather than
+failing. `merges` uses absolute 1-based sheet coordinates and lists only merges that
+intersect the requested range.
+
+#### `styleApply` — set the look
+
+```jsonc
+{ "spreadsheetId": "…", "range": "Sheet1!A1:C1",
+  "style": {
+    "background": "#1f4e78", "fontColor": "#ffffff",
+    "fontFamily": "Arial", "fontSize": 12,
+    "bold": true, "italic": false, "underline": false, "strikethrough": false,
+    "horizontalAlignment": "center", "verticalAlignment": "middle",
+    "wrap": "wrap", "numberFormat": "#,##0.00", "note": "Итоги за квартал"
+  } }
+// → { "updatedRange": "A1:C1", "applied": ["background","fontColor","bold",…] }
+```
+
+Every field is optional and applies to the whole range. Accepted values:
+
+| Field | Values |
+|---|---|
+| `horizontalAlignment` | `left`, `center`, `right` |
+| `verticalAlignment` | `top`, `middle`, `bottom` |
+| `wrap` | `wrap` (перенос), `clip` (обрезать), `overflow` (переполнение) |
+| `numberFormat` | любой формат Sheets (`#,##0.00`, `dd.mm.yyyy`, `0.0%`) или псевдоним: `number`, `integer`, `currency`, `percent`, `date`, `datetime`, `time`, `text` |
+
+`applied` lists the fields actually sent, so the caller can tell an ignored
+mis-spelled key from an applied one.
+
+#### `merge` — объединение ячеек
+
+```jsonc
+{ "spreadsheetId": "…", "range": "Sheet1!A1:C1", "mode": "all" }
+// → { "range": "A1:C1", "mode": "all", "changed": true }
+```
+
+`mode`: `all` (все ячейки), `across` (по строкам), `vertically` (по столбцам),
+`none` (разъединить). Merging keeps the top-left value, as Google does.
+
+`changed` reports whether the merge state actually differs after the call: merging
+a range that is already merged (or splitting one that is not) returns `false`. It
+is not an error — it means the document already looked the way the caller asked.
+
+#### `dimensions` — ширина столбцов и высота строк
+
+```jsonc
+{ "spreadsheetId": "…", "sheetName": "Sheet1",
+  "columns": [ { "index": 1, "width": 140 }, { "index": 2, "fit": true } ],
+  "rows":    [ { "index": 1, "height": 40 } ] }
+// → { "sheet": "Sheet1",
+//     "columns": [ { "index": 1, "width": 140 }, { "index": 2, "width": 96 } ],
+//     "rows":    [ { "index": 1, "height": 40 } ] }
+```
+
+`index` is 1-based. `width`/`height` are pixels; `fit: true` подгоняет под
+содержимое (для столбца — autoResizeColumn, для строки — autoResizeRows).
+`sheetName` optional, defaults to the first tab. Max 200 entries per list.
+
+#### `copyStyle` — оформление по образцу
+
+The workflow this exists for: «сделай как в прошлом месяце».
+
+```jsonc
+{ "spreadsheetId": "…", "sourceRange": "Sheet1!B2:F40",
+  "targetRange": "Sheet1!B42:F80",
+  "sourceSpreadsheetId": "…?" }
+// → { "mode": "copyTo", "sourceRange": "B2:F40", "targetRange": "B42:F80", "cells": 195 }
+```
+
+Two modes, and the response names which one ran:
+
+- **`copyTo`** — both ranges are in the same spreadsheet (no
+  `sourceSpreadsheetId`, or it equals `spreadsheetId`). Uses Google's own
+  `copyTo(…, PASTE_FORMAT)`, so borders, merges, number formats, conditional
+  formatting and data validation arrive exactly.
+- **`readAndApply`** — the source lives in another spreadsheet. The server reads
+  the style with the `styleRead` rules and re-applies it with `styleApply`,
+  including merges and column widths. This is faithful for colours, fonts,
+  alignment, number formats and merges; conditional formatting, data validation
+  and notes are not carried across files.
+
+The source and target ranges may differ in size: `copyTo` requires equal
+dimensions and fails with `BAD_REQUEST` otherwise, while `readAndApply` applies
+the source's law to the target's extent.
+
+#### `sheetFormat` — оформление листа целиком
+
+```jsonc
+{ "spreadsheetId": "…", "sheetName": "Sheet1",
+  "tabColor": "#1f4e78", "freezeRows": 1, "freezeColumns": 2, "gridlinesHidden": false }
+// → { "sheet": "Sheet1", "tabColor": "#1f4e78",
+//     "freezeRows": 1, "freezeColumns": 2, "gridlinesHidden": false }
+```
+
+`tabColor`: hex or `null` to clear. `freezeRows`/`freezeColumns`: 0 unfreezes.
+Omitted fields are left unchanged and echoed back as they are.
+
+### Sheets: управление листами (v3)
+
+Added with `format` in script 3.0.0 and reported as `capabilities.manage`. Every
+action addresses a tab either by `sheetName` or by `sheetId`; supplying both is
+allowed and `sheetId` wins.
+
+#### `renameSheet`
+
+```jsonc
+{ "spreadsheetId": "…", "sheetName": "Лист1", "newName": "Январь" }
+// → { "sheetId": 0, "title": "Январь", "renamedFrom": "Лист1" }
+```
+
+A name already used by another tab is refused with `BAD_REQUEST` naming the clash —
+Google itself allows silent duplicates in some clients, this bridge does not.
+
+#### `deleteSheet`
+
+```jsonc
+{ "spreadsheetId": "…", "sheetId": 123, "confirm": true }
+// → { "sheetId": 123, "title": "Черновик", "deleted": true }
+```
+
+Deleting is destructive and irreversible from the bridge, so it requires
+`confirm: true`; without it the answer is `BAD_REQUEST` with the tab name, which
+tells the model to ask the user first. Deleting the only remaining tab is refused.
+
+#### `duplicateSheet` — копия листа целиком
+
+```jsonc
+{ "spreadsheetId": "…", "sheetName": "Январь", "newName": "Февраль", "insertIndex": 2 }
+// → { "sheetId": 456, "title": "Февраль", "copiedFrom": "Январь" }
+```
+
+Copies the tab with **all** its formatting, column widths, merges, conditional
+formatting and formulas — the natural way to start next month from the previous
+one. `newName` defaults to `Копия <исходное имя>`. `insertIndex` is 1-based and
+optional; without it the copy lands at the end.
+
+### Drive: переименование
+
+#### `rename`
+
+```jsonc
+{ "fileId": "…", "name": "Договор 2026 — финал.docx" }
+// → { "id": "…", "name": "…", "previousName": "…", "kind": "file"|"folder" }
+```
+
+Works for files and folders (Drive gives both the same object). The id and
+everything else — sharing, location, version history — stay untouched, which is
+why renaming is safer than the `overwrite` upload path.
+
 ### Docs
 
 `docInfo` — structure summary.
@@ -311,5 +505,7 @@ client react without string matching.
 ## Compatibility
 
 `version` in `ping` is the script's own version. The client requires
-`version >= 2.0.0` for Docs actions; against a v1 script it still offers Drive
-and Sheets tools and reports Docs as unavailable rather than failing every call.
+`version >= 2.0.0` for Docs actions and `capabilities.format === true`
+(script `3.0.0`) for the formatting actions; against an older script it still
+offers Drive, Sheets and Docs tools and refuses a formatting call with an
+explanatory message instead of sending an action the server does not know.

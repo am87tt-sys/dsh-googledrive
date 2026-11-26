@@ -12,20 +12,44 @@ const PNG_1X1 = Buffer.from(
 )
 
 /** Handler table: action → (params) => data. Throwing yields `{ok:false}`. */
-function actions(state) {
+function actions(state, options) {
   const fail = (code, message) => {
     const error = new Error(message)
     error.code = code
     throw error
   }
 
+  /** Rows and columns an A1 range covers, e.g. "Sheet1!A1:D4". */
+  function rangeSize(a1) {
+    const body = String(a1).includes('!') ? String(a1).split('!').pop() : String(a1)
+    const [start, end] = body.split(':')
+    if (end === undefined) return { rows: 1, columns: 1 }
+    const parse = (cell) => {
+      const match = /^([A-Z]+)(\d+)$/i.exec(cell.trim())
+      if (match === null) return { column: 1, row: 1 }
+      let column = 0
+      for (const letter of match[1].toUpperCase()) column = column * 26 + (letter.charCodeAt(0) - 64)
+      return { column, row: Number(match[2]) }
+    }
+    const from = parse(start)
+    const to = parse(end)
+    return { rows: to.row - from.row + 1, columns: to.column - from.column + 1 }
+  }
+
   return {
     ping: () => ({
-      version: '2.0.0',
+      // An older script omits the formatting capability and reports its own version.
+      version: options.formatCapability === true ? '3.0.0' : '2.0.0',
       account: 'tester@example.com',
       timezone: 'Europe/Minsk',
       time: new Date(0).toISOString(),
-      capabilities: { drive: true, sheets: true, docs: true },
+      capabilities: {
+        drive: true,
+        sheets: true,
+        docs: true,
+        format: options.formatCapability === true,
+        manage: options.formatCapability === true,
+      },
     }),
 
     tree: (p) => ({
@@ -91,20 +115,175 @@ function actions(state) {
     docEdit: (p) => ({ id: p.documentId, title: 'Договор', results: p.replacements.map((r) => ({ find: r.find, replaced: 2 })), total: 2 * p.replacements.length }),
     docAppend: (p) => ({ id: p.documentId, appended: p.blocks.length }),
     docCreate: (p) => ({ id: 'new-doc', title: p.name, url: 'https://docs.google.com/document/d/new-doc/edit', appended: Array.isArray(p.blocks) ? p.blocks.length : 0 }),
+
+    // ── Оформление (v3) ──
+    styleRead: (p) => {
+      if (options.formatCapability !== true) fail('BAD_REQUEST', 'неизвестное действие: styleRead')
+      const size = rangeSize(p.range)
+      const rows = Math.min(size.rows, Number(p.maxRows) || 100)
+      const columns = Math.min(size.columns, Number(p.maxColumns) || 20)
+      const matrix = (fill) => Array.from({ length: rows }, () => Array.from({ length: columns }, () => fill))
+      const firstRow = (value, rest) => matrix(rest).map((row, index) => row.map(() => (index === 0 ? value : rest)))
+      return {
+        range: String(p.range).includes('!') ? String(p.range).split('!')[1] : String(p.range),
+        truncated: size.rows > rows || size.columns > columns,
+        sheet: { title: 'Sheet1', tabColor: '#1f4e78', freezeRows: 1, freezeColumns: 0, gridlinesHidden: false },
+        merges: [{ row: 1, column: 1, numRows: 1, numColumns: 3 }],
+        style: {
+          backgrounds: firstRow('#eeeeee', null),
+          fontColors: firstRow('#000000', null),
+          fontFamilies: matrix('Arial'),
+          fontSizes: matrix(11),
+          fontBolds: firstRow(true, false),
+          fontItalics: matrix(false),
+          fontUnderlines: matrix(false),
+          fontStrikethroughs: matrix(false),
+          horizontalAlignments: matrix('left'),
+          verticalAlignments: matrix('middle'),
+          wraps: matrix('overflow'),
+          numberFormats: matrix('#,##0.00'),
+        },
+      }
+    },
+
+    styleApply: (p) => {
+      if (options.formatCapability !== true) fail('BAD_REQUEST', 'неизвестное действие: styleApply')
+      const known = [
+        'background', 'fontColor', 'fontFamily', 'fontSize', 'bold', 'italic', 'underline',
+        'strikethrough', 'horizontalAlignment', 'verticalAlignment', 'wrap', 'numberFormat', 'note',
+      ]
+      const style = p.style ?? {}
+      for (const key of Object.keys(style)) {
+        if (!known.includes(key)) fail('BAD_REQUEST', 'неизвестное поле оформления: ' + key)
+      }
+      state.styles.push({ range: p.range, style })
+      return {
+        updatedRange: String(p.range).includes('!') ? String(p.range).split('!')[1] : String(p.range),
+        applied: known.filter((key) => key in style),
+      }
+    },
+
+    merge: (p) => {
+      if (!['all', 'across', 'vertically', 'none'].includes(p.mode)) fail('BAD_REQUEST', 'mode: all|across|vertically|none')
+      state.merges.push({ range: p.range, mode: p.mode })
+      return { range: p.range, mode: p.mode, changed: true }
+    },
+
+    dimensions: (p) => {
+      state.dimensions.push({ sheetName: p.sheetName, columns: p.columns, rows: p.rows })
+      return {
+        sheet: p.sheetName ?? 'Sheet1',
+        columns: (p.columns ?? []).map((entry) => ({ index: entry.index, width: entry.fit === true ? 96 : entry.width })),
+        rows: (p.rows ?? []).map((entry) => ({ index: entry.index, height: entry.fit === true ? 21 : entry.height })),
+      }
+    },
+
+    copyStyle: (p) => {
+      const sameSheet = p.sourceSpreadsheetId === undefined || p.sourceSpreadsheetId === p.spreadsheetId
+      const size = rangeSize(p.sourceRange)
+      state.copies.push({ sourceRange: p.sourceRange, targetRange: p.targetRange, sameSheet })
+      return {
+        mode: sameSheet ? 'copyTo' : 'readAndApply',
+        sourceRange: p.sourceRange,
+        targetRange: p.targetRange,
+        cells: size.rows * size.columns,
+      }
+    },
+
+    sheetFormat: (p) => ({
+      sheet: p.sheetName ?? 'Sheet1',
+      tabColor: p.tabColor === undefined ? '#1f4e78' : p.tabColor,
+      freezeRows: p.freezeRows === undefined ? 1 : p.freezeRows,
+      freezeColumns: p.freezeColumns === undefined ? 0 : p.freezeColumns,
+      gridlinesHidden: p.gridlinesHidden === undefined ? false : p.gridlinesHidden,
+    }),
+
+    // ── Управление листами (v3) ──
+    renameSheet: (p) => {
+      const tab = findTab(state, p)
+      const wanted = String(p.newName ?? '').trim()
+      if (wanted === '') fail('BAD_REQUEST', 'newName обязателен')
+      if (state.tabs.some((entry) => entry.title === wanted && entry.id !== tab.id)) {
+        fail('BAD_REQUEST', 'лист с именем «' + wanted + '» уже есть — выберите другое имя')
+      }
+      const previous = tab.title
+      tab.title = wanted
+      return { sheetId: tab.id, title: tab.title, renamedFrom: previous }
+    },
+
+    deleteSheet: (p) => {
+      const tab = findTab(state, p)
+      if (state.tabs.length <= 1) fail('BAD_REQUEST', 'нельзя удалить единственный лист таблицы')
+      if (p.confirm !== true) {
+        fail('BAD_REQUEST', 'удаление листа необратимо: подтвердите параметром confirm: true (лист «' + tab.title + '»)')
+      }
+      state.tabs = state.tabs.filter((entry) => entry.id !== tab.id)
+      return { sheetId: tab.id, title: tab.title, deleted: true }
+    },
+
+    duplicateSheet: (p) => {
+      const tab = findTab(state, p)
+      const wanted = p.newName === undefined ? 'Копия ' + tab.title : String(p.newName).trim()
+      if (state.tabs.some((entry) => entry.title === wanted)) {
+        fail('BAD_REQUEST', 'лист с именем «' + wanted + '» уже есть — выберите другое имя')
+      }
+      const copy = { id: Math.max(...state.tabs.map((entry) => entry.id)) + 1, title: wanted }
+      state.tabs.push(copy)
+      return { sheetId: copy.id, title: copy.title, copiedFrom: tab.title }
+    },
+
+    rename: (p) => {
+      const name = String(p.name ?? '').trim()
+      if (name === '') fail('BAD_REQUEST', 'name обязателен')
+      state.renames.push({ fileId: p.fileId, name })
+      return { id: p.fileId, name, previousName: 'старое.docx', kind: 'file' }
+    },
   }
+}
+
+/** Найти вкладку мока по sheetId или sheetName. */
+function findTab(state, params) {
+  if (params.sheetId !== undefined && params.sheetId !== null) {
+    const tab = state.tabs.find((entry) => entry.id === Number(params.sheetId))
+    if (tab === undefined) {
+      const error = new Error('лист с sheetId ' + params.sheetId + ' не найден')
+      error.code = 'NOT_FOUND'
+      throw error
+    }
+    return tab
+  }
+  const name = params.sheetName
+  if (name === undefined || name === null || String(name).trim() === '') {
+    const error = new Error('нужен sheetName или sheetId')
+    error.code = 'BAD_REQUEST'
+    throw error
+  }
+  const tab = state.tabs.find((entry) => entry.title === String(name))
+  if (tab === undefined) {
+    const error = new Error('лист не найден: ' + name)
+    error.code = 'NOT_FOUND'
+    throw error
+  }
+  return tab
 }
 
 /**
  * Start the mock bridge.
  *
- * @param {{token?: string, port?: number}} [options]
+ * @param {{token?: string, port?: number, formatCapability?: boolean}} [options]
+ *   `formatCapability` defaults to false so a test must opt in to the v3
+ *   formatting action set, mirroring an older deployment unless asked otherwise.
  * @returns {Promise<{url: string, calls: Array<{action: string, params: object}>, state: object, close: () => Promise<void>}>}
  */
 export async function startMockBridge(options = {}) {
   const token = options.token ?? 'test-token'
-  const state = { uploads: [], writes: [], appends: [] }
+  const settings = { formatCapability: options.formatCapability === true }
+  const state = {
+    uploads: [], writes: [], appends: [], styles: [], merges: [], dimensions: [], copies: [], renames: [],
+    tabs: [{ id: 0, title: 'Sheet1' }, { id: 1, title: 'Второй' }],
+  }
   const calls = []
-  const table = actions(state)
+  const table = actions(state, settings)
   let mode = 'normal'
 
   const server = createServer((request, response) => {

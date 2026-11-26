@@ -70,6 +70,47 @@ Drive URLs map to ids like this — extract the id, never pass the whole URL:
   `gdrive_sheet_write` anchors at an explicit cell and overwrites what is under it.
 - `gdrive_sheet_clear` keeps formatting. It does not delete rows.
 
+### Renaming, copying and deleting tabs
+
+- gdrive_sheet_rename renames a tab; it refuses a name another tab already uses,
+  which is the behaviour you want — Google's own UI can create near-duplicates.
+- gdrive_sheet_duplicate copies a tab **with** its formatting, column widths,
+  merges, formulas and conditional formatting. For «сделай как в прошлом месяце»
+  this is better than formatting an empty tab: copy, then replace the data.
+- gdrive_sheet_delete is irreversible from the bridge and requires
+  confirm: true. Never pass it on your own initiative: name the tab, say that it
+  will be deleted, and wait for the user's explicit yes. The last remaining tab
+  cannot be deleted.
+- Tabs can be addressed by sheetName or sheetId (from gdrive_sheet_meta);
+  sheetId wins when both are present and survives renames.
+- gdrive_rename renames a Drive file or folder in place: the id, sharing, folder
+  and version history stay intact. Prefer it over re-uploading under a new name.
+
+### Formatting (script 3.0.0+)
+
+Formatting is a separate action set; values are never touched by it.
+
+- **«Сделай как здесь»** — read the sample first (`gdrive_sheet_style_read`), then
+  apply (`gdrive_sheet_style_apply`). Reading also gives you the sheet's freeze
+  state, tab colour and merges, which the style call alone does not set.
+- **Copying a look** — `gdrive_sheet_copy_style(sourceRange, targetRange)` is
+  shorter than read+apply when the sample is in the same spreadsheet: it uses
+  Google's own format paste, so borders, merges, number formats and conditional
+  formatting arrive exactly. Across files it reads and re-applies, which is
+  faithful for colours/fonts/alignment/formats/merges/widths but does not carry
+  conditional formatting, data validation or notes.
+- Ranges may differ in size within one sheet only when using read+apply; the
+  format paste requires equal dimensions and fails otherwise.
+- Colours are `#rrggbb`; `null` clears a fill, font colour or note. Number formats
+  accept Sheets syntax (`#,##0.00`, `dd.mm.yyyy`) or aliases (`number`,
+  `currency`, `percent`, `date`, `datetime`, `text`).
+- Not available at all: creating conditional formatting or data validation,
+  charts, pivot tables, images, protected ranges, permissions. Say so instead of
+  attempting it.
+- If a formatting call answers «нет поддержки «format»», the deployment runs an
+  older script — tell the user to redeploy `apps-script/Code.gs` as a new version;
+  the URL and token stay the same. Do not retry the call.
+
 ## Docs
 
 - `gdrive_doc_read` returns the body as plain text: paragraphs on separate lines,

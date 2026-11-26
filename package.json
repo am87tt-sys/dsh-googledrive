@@ -1,6 +1,6 @@
 {
   "name": "@amov87/dsh-googledrive",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "Google Drive, Docs and Sheets tools for DeepSeek Harness — through your own Apps Script web app, with no Google Cloud project and no OAuth.",
   "type": "module",
   "license": "MIT",
